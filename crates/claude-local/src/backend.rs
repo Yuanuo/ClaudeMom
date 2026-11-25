@@ -145,6 +145,18 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/extensions.mjs"),
     ),
     (
+        "page-api.mjs",
+        include_bytes!("../runtime/page-api.mjs"),
+    ),
+    (
+        "ext-backend.mjs",
+        include_bytes!("../runtime/ext-backend.mjs"),
+    ),
+    (
+        "ext-backend-runner.mjs",
+        include_bytes!("../runtime/ext-backend-runner.mjs"),
+    ),
+    (
         "conversation-service.mjs",
         include_bytes!("../runtime/conversation-service.mjs"),
     ),
@@ -1238,6 +1250,13 @@ fn claude_processes() -> Result<String> {
     Ok(String::new())
 }
 
+/// 当前用户的 Claude Desktop 进程清单，每行 `{pid} {命令行}`，含 Electron 子进程（`--type=`）
+/// 和补丁副本这类同名进程，按命令行自行区分。给宿主的「自动接管」用：它要认出用户自己开的
+/// 官方 Claude（没有 `--proxy-server=http://127.0.0.1:<port>`），退出后再经本地服务重开。
+pub fn desktop_process_listing() -> Result<String> {
+    claude_processes()
+}
+
 #[cfg(target_os = "macos")]
 fn version(source: &Path) -> String {
     if !source.is_dir() {
@@ -2020,6 +2039,8 @@ fn start_backend(
     if config.voice_input {
         host().prepare_dictation_service()?;
     }
+    // 注入计划在本地服务起来之前备好：页面一加载就要用。
+    crate::extensions::refresh_page_plan();
     let instance = uuid::Uuid::new_v4().to_string();
     let ready_file = root.join("ready.json");
     let log = private_file(&root.join("proxy.log"))?;
@@ -2081,6 +2102,8 @@ fn start_backend(
         .env("CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR", root.join(crate::extensions::BUILTIN_DIR))
         .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
         .env("CLAUDE_LOCAL_EXTENSIONS_STATE", root.join("extensions.json"))
+        .env("CLAUDE_LOCAL_PAGE_PLAN", root.join(crate::extensions::plan::PLAN_FILE))
+        .env("CLAUDE_LOCAL_PAGE_STATUS", root.join(crate::extensions::STATUS_FILE))
         .env("CLAUDE_LOCAL_VOICE_INPUT", flag(config.voice_input))
         .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
         .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
@@ -2094,6 +2117,10 @@ fn start_backend(
         .env("CLAUDE_LOCAL_PLAN", config.normalized_plan());
     if let Some(dir) = recorded_data_dir() {
         command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
+    }
+    // 宿主自己托管拓展后台时，把它的凭据文件告诉本地服务：页面的后台调用转给宿主，同一个拓展只有一个后台实例。
+    if let Some(receipt) = host().extension_host_receipt() {
+        command.env("CLAUDE_LOCAL_EXT_HOST_RECEIPT", receipt);
     }
     command
         .stdin(Stdio::piped())
@@ -4001,9 +4028,9 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         let old: ClaudeLocalSettings = serde_json::from_value(json!({ "enabled": true, "localShell": true })).unwrap();
         assert!(!old.three_p_mode);
         assert!(value.get("localShell").is_none());
-        // 合并式主页默认关（经典主页有「对话 | Cowork」切换）。
-        assert!(!legacy.hub_home);
-        assert_eq!(value["hubHome"], false);
+        // 合并式主页默认开（录制模板的账号在这个实验组里）；旧版设置文件没有这一项也按开。
+        assert!(legacy.hub_home);
+        assert_eq!(value["hubHome"], true);
         // 第三方模式默认关。
         assert!(!legacy.three_p_mode);
         assert_eq!(value["threePMode"], false);
