@@ -44,6 +44,10 @@ export function runtimeConfig(env = process.env) {
   const model = env.CLAUDE_LOCAL_GATEWAY_MODEL || "claude-sonnet-4-6";
   const smallModel = env.CLAUDE_LOCAL_GATEWAY_SMALL_MODEL || model;
   const key = env.CLAUDE_LOCAL_GATEWAY_KEY || "magpie";
+  const apiFormat = env.CLAUDE_LOCAL_GATEWAY_API_FORMAT || "anthropic";
+  if (!["anthropic", "openai_responses"].includes(apiFormat)) {
+    throw new Error("Unsupported Claude upstream API format");
+  }
   if (!isText(model, 512) || !model || !isText(smallModel, 512) || !smallModel ||
     !isText(key, 8192) || /[\r\n]/.test(key)) {
     throw new Error("Invalid Claude local gateway configuration");
@@ -125,7 +129,7 @@ export function runtimeConfig(env = process.env) {
     return resolved;
   })();
   return {
-    managed, gateway, model, smallModel, key, routes,
+    managed, gateway, model, smallModel, key, routes, apiFormat,
     models: [...new Set([model, smallModel, ...models])],
     modelWindows,
     modelNames,
@@ -275,7 +279,7 @@ export function gatewayModel(config, requested) {
 
 const GATEWAY_RAW_LIMIT = 1 << 20;
 
-function gatewayErrorText(value) {
+export function gatewayErrorText(value) {
   if (!isRecord(value)) return "";
   const error = value.error;
   if (typeof error === "string") return error;
@@ -416,6 +420,39 @@ export function gatewayRequest(config, raw) {
 
 export function gatewayBody(config, raw) {
   return gatewayRequest(config, raw).body;
+}
+
+/**
+ * 清理转发给上游的 anthropic-beta 请求头。
+ *
+ * Desktop 6.x 在 Code 页签里强制以 CLAUDE_CODE_OAUTH_TOKEN 启动内置 Claude Code，
+ * CLI 会自动附带 `oauth-2025-04-20` beta 标记。本地服务把凭据替换成用户的上游 Key 后，
+ * 仍留着 `oauth-*` 会让按 OAuth 鉴权分流的网关（含官方 API 及中转）拒掉普通 API Key 返回 401，
+ * 界面进而提示「无法验证您的登录」（#45）。只有上游 Key 本身是 Anthropic OAuth 令牌时才保留。
+ */
+export function gatewayBetaHeader(rawBeta, key) {
+  const text = Array.isArray(rawBeta) ? rawBeta.join(",") : String(rawBeta ?? "");
+  if (!text.trim()) return undefined;
+  if (typeof key === "string" && key.startsWith("sk-ant-oat")) return text;
+  const kept = text
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry && !/^oauth-/i.test(entry));
+  return kept.length ? kept.join(",") : undefined;
+}
+
+/**
+ * 生成符合 Desktop 6.x 格式的本地 sessionKey：
+ * 前缀 `sk-ant-sid02-` 后跟 16 字节账号 UUID 的 base64url（22 字符），
+ * 让客户端的账号解析（Qk）准确解出本地 ACCOUNT.uuid，多账号场景下不再判成「无主会话」拒签 OAuth。
+ */
+export function localSessionKey(accountUuid) {
+  const hex = String(accountUuid ?? "").replace(/-/g, "");
+  if (/^[0-9a-f]{32}$/i.test(hex)) {
+    const encoded = Buffer.from(hex, "hex").toString("base64url");
+    return `sk-ant-sid02-${encoded}-local-session`;
+  }
+  return `${accountUuid}-local-session`;
 }
 
 /**

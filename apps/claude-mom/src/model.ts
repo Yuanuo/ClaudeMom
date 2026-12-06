@@ -6,6 +6,12 @@ export type CommandStatus = "ok" | "failed" | string;
 export type CommandResult<T> = T & { status: CommandStatus; message: string };
 
 export type UpstreamSource = "manual" | "ccswitch" | "magpie" | "codexpp";
+export type ApiFormat = "anthropic" | "openai_responses";
+
+export const API_FORMAT_LABELS: Record<ApiFormat, string> = {
+  anthropic: "Anthropic Messages",
+  openai_responses: "OpenAI Responses",
+};
 
 /** 一条模型映射：官方角色 → 实际请求的上游模型。 */
 export type ModelRoute = {
@@ -36,6 +42,7 @@ export type UpstreamProfile = {
   name: string;
   baseUrl: string;
   apiKey: string;
+  apiFormat: ApiFormat;
   model: string;
   smallModel: string;
   models: string[];
@@ -166,6 +173,30 @@ export type ClaudeConfig = {
   codeShareHome?: boolean;
   /** 启动前把命令行建的会话加进 Desktop 的会话列表。 */
   importCliSessions?: boolean;
+  /** 开启手机遥控（本地 Desktop Bridge + 手机 Web/PWA 遥控页）。 */
+  remoteControl?: boolean;
+  /** 手机遥控监听 0.0.0.0（允许同 Wi-Fi / Tailscale 手机直连）。 */
+  remoteControlLan?: boolean;
+  /** 手机遥控固定端口（0 表示自动分配）。 */
+  remoteControlPort?: number;
+  /** 后台自动接管直接双击启动的官方 Claude Desktop。 */
+  autoTakeover?: boolean;
+};
+
+export type AutostartStatus = {
+  supported: boolean;
+  enabled: boolean;
+};
+
+export type RemoteControlInfo = {
+  enabled: boolean;
+  running?: boolean;
+  host?: string;
+  port?: number;
+  url?: string;
+  pairCode?: string;
+  environments?: Array<{ id: string; machineName?: string; directory?: string; online?: boolean }>;
+  sessions?: Array<{ id: string; title?: string; status?: string; pendingPermissions?: number }>;
 };
 
 /** 多语言文本：字符串，或 `{ en, zh, ... }`。 */
@@ -370,13 +401,13 @@ export const SOURCE_LABELS: Record<string, string> = {
 };
 
 export const IMPORT_SOURCES: Array<{ id: UpstreamSource; label: string; detail: string }> = [
-  { id: "ccswitch", label: "cc-switch", detail: "导入 cc-switch 里的 Claude 供应商" },
+  { id: "ccswitch", label: "cc-switch", detail: "导入 Claude / Desktop 和 Codex 的 Anthropic、Responses 节点" },
   { id: "magpie", label: "Magpie", detail: "把 Magpie 的本机网关当上游" },
   { id: "codexpp", label: "Codex++", detail: "把 Codex++ 的本机网关当上游" },
 ];
 
 export function emptyProfile(): UpstreamProfile {
-  return { id: "", name: "", baseUrl: "", apiKey: "", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, routes: [], source: "manual", sourceId: "" };
+  return { id: "", name: "", baseUrl: "", apiKey: "", apiFormat: "anthropic", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, routes: [], source: "manual", sourceId: "" };
 }
 
 export function hostOf(url: string): string {
@@ -399,6 +430,8 @@ export function profileProblem(profile: UpstreamProfile): string | null {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Base URL 要以 http:// 或 https:// 开头";
   if (/\/v1\/messages\/?$/.test(parsed.pathname)) return "Base URL 只写到根地址，不要带 /v1/messages";
+  if (/\/responses\/?$/.test(parsed.pathname)) return "Base URL 不要带 /responses，请保留它前面的地址";
+  if ((profile.apiFormat ?? "anthropic") === "anthropic" && /\/v1\/?$/.test(parsed.pathname)) return "Anthropic Base URL 不要带 /v1";
   if (!profile.model.trim()) return "选一个默认模型";
   // 映射：官方 ID 必须是 Claude 身份，且不能重复（选择器里 ID 必须唯一）。
   // 没填实际模型的行不参与校验，先把角色配置留住。

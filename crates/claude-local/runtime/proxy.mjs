@@ -28,19 +28,24 @@ import { fileURLToPath } from "node:url";
 import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { clientModel, clientModels, createGatewayStreamParser, createStateStore, gatewayHttpError, gatewayModel, gatewayRequest as prepareGatewayRequest, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelLabel, modelList, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
-import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { clientModel, clientModels, createGatewayStreamParser, createStateStore, gatewayBetaHeader, gatewayHttpError, gatewayModel, gatewayRequest as prepareGatewayRequest, gatewayTarget, isLocalNetworkHost, isPrivateFile, localSessionKey, mergePoolModels, modelLabel, modelList, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { responsesRequest } from "./gateway.mjs";
+import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createArtifactService } from "./artifacts.mjs";
+import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
 import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
 import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
 import { PAGE_API_PREFIX, createPageApi } from "./page-api.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
+import { createSkillService } from "./skills.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
 const officialAssets = runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
+const frameAssets = createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
 const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
   ? fs.readFileSync(path.join(here, "page-shim.js"))
@@ -86,7 +91,7 @@ function addLocalizationShim(html, officialLocales) {
   return `${html.slice(0, contentStart)}${withoutMeta.slice(0, insertAt)}${additions}${withoutMeta.slice(insertAt)}${html.slice(headEnd.index)}`;
 }
 
-const officialShell = runtime.managed
+const officialShell = runtime.managed && officialAssets
   ? addLocalizationShim(officialAssets.indexHtml, officialAssets.i18nLocales)
   : null;
 
@@ -508,13 +513,18 @@ function json(res, obj, code = 200, extraHeaders = {}) {
   res.end(body);
 }
 
+// Chromium 允许的最长 cookie 有效期（400 天）：Desktop 6.x 选 sessionKey / lastActiveOrg 时
+// 同域（claude.ai 与 .claude.ai）按 expirationDate 降序取第一个；带 Max-Age 才能压过用户之前
+// 在官方 .claude.ai 留下的持久化 sessionKey，避免 Code 换票误判成「账号不一致」报 401（#45）。
+const LOCAL_COOKIE_MAX_AGE = 34560000;
+
 function activeOrgCookies() {
   return [
     `org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `active_org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `last_active_org=${ORG.uuid}; Path=/; SameSite=Lax`,
-    `lastActiveOrg=${ORG.uuid}; Domain=.claude.ai; Path=/; Secure; SameSite=None`,
-    `sessionKey=${ACCOUNT.uuid}-local-session; Path=/; HttpOnly; Secure; SameSite=None`,
+    `lastActiveOrg=${ORG.uuid}; Domain=.claude.ai; Path=/; Max-Age=${LOCAL_COOKIE_MAX_AGE}; Secure; SameSite=None`,
+    `sessionKey=${localSessionKey(ACCOUNT.uuid)}; Path=/; Max-Age=${LOCAL_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=None`,
   ];
 }
 
@@ -559,6 +569,7 @@ const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
 const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs）
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
+const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
@@ -577,6 +588,67 @@ const projectApi = createProjectApi({
   readBody,
   decodeJsonBody,
 });
+
+function claudeAppDataDir() {
+  if (process.platform === "win32") {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Claude");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "Claude");
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "Claude");
+}
+
+const ARTIFACT_ROOT = process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
+  claudeAppDataDir(),
+  "typed-artifacts",
+  ACCOUNT.uuid.replace(/-/g, "").slice(0, 8),
+  ORG.uuid.replace(/-/g, "").slice(0, 8),
+);
+const FRAME_ROOT = process.env.CLAUDE_LOCAL_FRAME_ROOT || (
+  STATE_FILE ? path.join(path.dirname(STATE_FILE), "frame-runtime") : path.join(here, "frame-runtime")
+);
+const FRAME_ASSETS_AVAILABLE = Boolean(officialAssets?.read?.("/frame-shell.html"));
+const artifactService = createArtifactService({
+  artifactRoot: ARTIFACT_ROOT,
+  frameRoot: FRAME_ROOT,
+  origin: "https://claude.ai",
+  officialAssets,
+  frameAssets,
+  localAccount: ACCOUNT,
+  log,
+});
+const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
+  STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
+);
+const skillService = createSkillService({ stateDir: SKILLS_ROOT, log });
+
+const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
+const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
+  ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
+  : null;
+const remoteBridge = createRemoteBridge({
+  apiBaseUrl: "https://api.anthropic.com",
+  ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
+  getModels: () => ({
+    defaultModel: runtime.model,
+    models: runtime.models.map((id) => ({
+      id,
+      name: runtime.modelNames?.[id]?.name || id,
+    })),
+  }),
+  ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
+  ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
+  log,
+});
+if (REMOTE_CONTROL_ENABLED) {
+  const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
+  const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+  remoteBridge.startMobileServer({
+    port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
+    host: remoteHost,
+  }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
+}
 
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
@@ -607,6 +679,7 @@ const conversationService = createConversationService({
   request: (target, options, callback) => gatewayRequest(target, options, callback),
   projectContext: (conv) => projectApi.context(conv.project_uuid),
   hasProject: (uuid) => projectApi.has(uuid),
+  artifacts: artifactService,
 });
 
 function pushMessage(conv, msg) {
@@ -762,8 +835,46 @@ function normalizeAccountProfile(source = {}) {
   };
 }
 
-function localUserAccess() {
+// Artifacts 必需的 3 项访问权限（不改写 cowork / computer_use / remote_control 等其他开关）：
+// cobalt_plinth 解锁侧栏 Artifacts 入口，wiggle 支持 iframe 协同，mcp_artifacts 放行内置 MCP。
+const ARTIFACT_ACCESS_FEATURES = {
+  cobalt_plinth: "available",
+  wiggle: "available",
+  mcp_artifacts: "available",
+  ...(REMOTE_CONTROL_ENABLED ? {
+    claude_code_remote_control: "available",
+    cowork_remote_control: "available",
+  } : {}),
+};
+
+function applyArtifactAccess(access) {
+  if (!access || typeof access !== "object") return access;
+  const patchList = (list, ensureMissing = false) => {
+    const items = Array.isArray(list) ? list : [];
+    const seen = new Set();
+    const mapped = items.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const status = ARTIFACT_ACCESS_FEATURES[entry.feature];
+      if (!status) return entry;
+      seen.add(entry.feature);
+      return entry.status === status ? entry : { ...entry, status };
+    });
+    if (ensureMissing) {
+      for (const [feature, status] of Object.entries(ARTIFACT_ACCESS_FEATURES)) {
+        if (!seen.has(feature)) mapped.push({ feature, status });
+      }
+    }
+    return mapped;
+  };
   return {
+    ...access,
+    features: patchList(access.features, true),
+    account_features: patchList(access.account_features, false),
+  };
+}
+
+function localUserAccess() {
+  return applyArtifactAccess({
     features: [],
     account_features: [],
     organization_permissions: [],
@@ -773,7 +884,7 @@ function localUserAccess() {
     code_execution_network_egress_settable: "disabled",
     artifacts_setting_blocks_classic_sharing: false,
     classic_sharing_block_reason: null,
-  };
+  });
 }
 
 function localBootstrap() {
@@ -868,6 +979,77 @@ function allowProjectImages(result, template) {
   };
 }
 
+// Projects 与 Code Projects 入口开关：sink_planter_vase（1946445808）与 amber_tributary_*。
+const PROJECTS_FEATURE_ID = "1946445808";
+const CODE_PROJECT_FLAGS = [
+  "amber_tributary_heron",
+  "amber_tributary_osprey",
+  "amber_tributary_wren",
+  "amber_tributary_ptarmigan",
+];
+function javaHashId(name) {
+  let hash = 0;
+  for (const ch of name) hash = (Math.imul(31, hash) + ch.charCodeAt(0)) | 0;
+  return String(hash >>> 0);
+}
+function forceProjects(result, template) {
+  if (!template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  const features = {
+    ...result.org_growthbook.features,
+    [PROJECTS_FEATURE_ID]: { defaultValue: true },
+  };
+  for (const name of CODE_PROJECT_FLAGS) features[javaHashId(name)] = { defaultValue: true };
+  result.org_growthbook = { ...result.org_growthbook, features };
+}
+
+// Code 面板与新建项目弹窗所需的轻量本地化接口（避免转发上游 403/超时）：
+function localCodeApi(req, res, url, p) {
+  if (p === "/api/v2/rum" || p.startsWith("/api/event_logging/")) {
+    json(res, {});
+    return true;
+  }
+  if (/^\/api\/eval\//.test(p)) {
+    json(res, {});
+    return true;
+  }
+  if (p === "/api/frame/contract/latest") {
+    json(res, artifactService.latestContract());
+    return true;
+  }
+  if (p === "/api/directory/server-urls") {
+    json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
+    return true;
+  }
+  if (req.method === "GET" && p === "/api/artifacts/mcp") {
+    json(res, {});
+    return true;
+  }
+  if (/^\/api\/organizations\/[^/]+\/code\/repos$/.test(p)) {
+    json(res, {
+      repos: [], data: [], items: [],
+      pagination: { has_more: false, next_cursor: null, total: 0, limit: 100, offset: 0 },
+    });
+    return true;
+  }
+  if (/^\/api\/organizations\/[^/]+\/code\/repos\/resync$/.test(p)) {
+    json(res, { ok: true });
+    return true;
+  }
+  if (p === "/v1/code/github/org-connection/installations-status") {
+    json(res, { installations: [], org_connection: null, connected: false, viewer: null });
+    return true;
+  }
+  if (p === "/v1/code/mcp-config/prewarm") {
+    json(res, {});
+    return true;
+  }
+  if (p === "/v1/code/repository-trust") {
+    json(res, { repositories: [] });
+    return true;
+  }
+  return false;
+}
+
 let resolvedBootstrapCache;
 // 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置里的用户名换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
@@ -903,6 +1085,8 @@ function resolvedBootstrap() {
   if (!runtime.hubHome) useClassicHome(result, template);
   allowConnectorSignIn(result, template);
   allowProjectImages(result, template);
+  forceProjects(result, template);
+  result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
@@ -920,9 +1104,16 @@ let REST_CONV_TEMPLATE = null;
  * 模板里录下的 Anthropic 示例技能，内容只能从 Anthropic 下载，本地模式一个都装不上。
  * 原样标成「已启用」的话，Claude 每次同步都要去下载、全部失败（0 downloaded / 5 failed）。
  */
-function offlineSkills(data) {
-  if (!Array.isArray(data?.skills)) return data;
-  return { ...data, skills: data.skills.map((skill) => ({ ...skill, enabled: false })) };
+function loadRecordedSkills() {
+  if (dataManaged) return [];
+  const f = path.join(POC_MOCK, "api", "skills.json");
+  if (!fs.existsSync(f)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(f, "utf8"));
+    return Array.isArray(data?.skills) ? data.skills : [];
+  } catch {
+    return [];
+  }
 }
 
 // 记忆（#43）：本地网关没有记忆合成，模型请求也不带记忆。这里只让设置页读写的形状对得上
@@ -994,9 +1185,23 @@ function restMessages(c) {
       created_at: created, updated_at: created, ...extra,
     });
     messages.push(entry(turn.humanId, "human", turn.humanIndex, turn.humanParent, turn.prompt || ""));
-    if (turn.complete || turn.text) {
-      messages.push(entry(turn.asstId, "assistant", turn.asstIndex, turn.humanId, turn.text || "",
-        turn.complete ? { stop_reason: turn.stopReason === "error" ? "error" : "end_turn" } : {}));
+    if (turn.complete || turn.text || turn.toolCalls?.length) {
+      const blocks = [];
+      for (const call of turn.toolCalls || []) {
+        blocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.input || {} });
+        blocks.push({
+          type: "tool_result",
+          tool_use_id: call.id,
+          name: call.name,
+          content: [{ type: "text", text: call.result || "" }],
+          is_error: false,
+        });
+      }
+      blocks.push({ type: "text", text: turn.text || "", citations: [] });
+      messages.push(entry(turn.asstId, "assistant", turn.asstIndex, turn.humanId, turn.text || "", {
+        content: blocks,
+        ...(turn.complete ? { stop_reason: turn.stopReason === "error" ? "error" : "end_turn" } : {}),
+      }));
     }
   }
   return messages;
@@ -1019,6 +1224,7 @@ function convToRest(c, { messages = false } = {}) {
     // 而旧模板字段也可能是 null，因此本地 API 必须保证返回正确形状。
     settings: REST_CONV_TEMPLATE.settings && typeof REST_CONV_TEMPLATE.settings === "object" ? REST_CONV_TEMPLATE.settings : {},
     project_uuid: project ? project.uuid : null,
+    chat_project_id: project ? project.uuid : null,
     ...(project ? { project: { uuid: project.uuid, name: project.name } } : {}),
     is_starred: REST_CONV_TEMPLATE.is_starred ?? false,
     is_archived: REST_CONV_TEMPLATE.is_archived ?? false,
@@ -1136,6 +1342,11 @@ function mockApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   const method = req.method;
 
+  // Artifacts：frame 列表/类型/文档/新建 和 claude-artifacts MCP。
+  // 必须在通用 /api/frame/* 兜底之前，否则会先落到空 pageShape。
+  if (artifactService.handleFrameApi(method, url, req, res)) return;
+  if (method === "POST" && p === "/api/artifacts/mcp") return serveArtifactsMcp(req, res, url, url.hostname);
+
   // Code 的上下文来自 CLI model_selector，不读取网页的 hard_limit。
   const selector = p.match(/^\/api\/(?:organizations\/[^/]+\/)?model_selector\/([^/]+)$/);
   if (method === "GET" && selector) {
@@ -1186,6 +1397,11 @@ function mockApi(req, res, url) {
     });
   }
 
+  const skillOrgRoute = /^\/api\/organizations\/[^/]+\/(skills(?:\/.*)?)$/.exec(p)?.[1];
+  if (skillOrgRoute && skillService.handleSkillApi(req, res, url, skillOrgRoute, { recordedSkills: loadRecordedSkills() })) {
+    return;
+  }
+
   // 录制下来的真实接口形状（mock/api/*.json）
   const apiMap = [
     [/\/reflections\/settings$/, "reflections_settings"],
@@ -1193,7 +1409,6 @@ function mockApi(req, res, url) {
     [/\/mcp\/remote_servers_with_connection$/, "mcp_servers"],
     [/^\/api\/account_profile$/, "account_profile"],
     [/\/trial_status$/, "trial_status"],
-    [/\/skills\/list-skills$/, "skills"],
     [/\/experiences\/claude_web$/, "experiences"],
   ];
   for (const [re, slug] of apiMap) {
@@ -1202,7 +1417,6 @@ function mockApi(req, res, url) {
       if (!dataManaged && fs.existsSync(f)) {
         try {
           const data = JSON.parse(fs.readFileSync(f, "utf8"));
-          if (slug === "skills") return json(res, offlineSkills(data));
           return slug === "account_profile"
             ? jsonWithActiveOrg(res, normalizeAccountProfile(data))
             : json(res, data);
@@ -1224,7 +1438,6 @@ function mockApi(req, res, url) {
             avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
           },
           trial_status: { eligible: false, in_trial: false, trial_status: null },
-          skills: { skills: [] },
           experiences: { experiences: [], rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} } },
         };
         return slug === "account_profile"
@@ -1274,6 +1487,43 @@ function mockApi(req, res, url) {
         experiment: null, experimentResult: null,
       };
     }
+    // 开启手机遥控时同时放开桌面端 Remote Control (rc-serve / rcAutoEnable) 与 Cowork Dispatch 开关：
+    // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,
+    // 133902057=use /v1/code/sessions, 30891128=unattended serving,
+    // 2392971184=rcAutoEnable main gate, 2229805612=auto-enable default, 976614668=user reconnect,
+    // 2216414644/939257113=Cowork Dispatch mobile channel & CCR eligible。
+    if (REMOTE_CONTROL_ENABLED) {
+      for (const id of [
+        "1183214304",
+        "3764441751",
+        "592261068",
+        "133902057",
+        "30891128",
+        "2392971184",
+        "2229805612",
+        "976614668",
+        "2216414644",
+        "939257113",
+      ]) {
+        features[id] = {
+          value: true, on: true, off: false, source: "force",
+          experiment: null, experimentResult: null,
+        };
+      }
+      // 1410651677 = rc-serve 运行时配置：默认随账号开启服务、允许无文件夹模式、启用 watch SSE 与 work secret 附着。
+      features["1410651677"] = {
+        value: {
+          defaultServeOn: true,
+          defaultFollowsAutoRc: true,
+          offerNoFolder: true,
+          watchSessions: true,
+          attachWithWorkSecret: true,
+          resumeStoppedSessions: true,
+        },
+        on: true, off: false, source: "force",
+        experiment: null, experimentResult: null,
+      };
+    }
     return json(res, { features });
   }
 
@@ -1294,14 +1544,12 @@ function mockApi(req, res, url) {
     return json(res, { invoices: [], next_page: null });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts$/.test(p)) {
-    return json(res, { artifacts: [] });
+    return json(res, { artifacts: artifactService.artifacts.listArtifacts() });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
-    return json(res, { count: 0 });
+    return json(res, { count: artifactService.artifacts.listArtifacts().length });
   }
-  if (method === "GET" && /^\/api\/frame\/frames(?:\/external)?$/.test(p)) {
-    return json(res, { frames: [] });
-  }
+  // /api/frame/frames[/external] 已由 mockApi 开头的 artifactService.handleFrameApi 处理。
   const notifications = p.match(/^\/api\/organizations\/([^/]+)\/notification\/preferences$/);
   if (notifications && (method === "GET" || method === "PATCH")) {
     const org = notifications[1];
@@ -1352,6 +1600,7 @@ function mockApi(req, res, url) {
   if (pluginApi(req, res, url, p)) return;
   if (connectorApi(req, res, url, p)) return;
   if (projectApi.handle(req, res, url, p)) return;
+  if (localCodeApi(req, res, url, p)) return;
 
   // 分页/列表类接口：客户端会 flatMap 取 .items/.data，回 {} 会出 [undefined] 元素
   // → render 时 TypeError 进 fatal boundary（0NV6PUA 崩溃页的来源）
@@ -1372,12 +1621,42 @@ function mockApi(req, res, url) {
       created_at: Math.floor(Date.now() / 1000),
     });
   }
-  // /v1/code/sessions/watch 是 EventSource：必须 text/event-stream
-  // 实测桌面端也会直接对 /v1/code/sessions 开 EventSource；按 Accept 分流，
-  // 否则 EventSource 收到 application/json 会中断连接，Code 面板永远停在骨架屏。
+  // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
+  if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
+    const projectId = url.searchParams.get("chat_project_id");
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 100);
+    const cursor = Math.max(Number(url.searchParams.get("cursor")) || 0, 0);
+    const rows = [...CONV_STATE.values()]
+      .filter((c) => c.project_uuid === projectId)
+      .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+    const page = rows.slice(cursor, cursor + limit).map((c) => ({
+      id: c.uuid,
+      uuid: c.uuid,
+      session_id: c.uuid,
+      name: c.name || "New task",
+      title: c.name || "New task",
+      chat_project_id: c.project_uuid ?? null,
+      project_uuid: c.project_uuid ?? null,
+      session_status: c.turns?.some((t) => !t.complete) ? "running" : "idle",
+      status: c.turns?.some((t) => !t.complete) ? "running" : "idle",
+      lifecycle_status: c.turns?.some((t) => !t.complete) ? "running" : "idle",
+      created_at: c.created_at,
+      updated_at: c.updated_at,
+      model: c.model || runtime.model,
+    }));
+    return json(res, {
+      sessions: page,
+      data: page,
+      items: page,
+      next_cursor: cursor + limit < rows.length ? String(cursor + limit) : null,
+      has_more: cursor + limit < rows.length,
+    });
+  }
+  if (projectApi.handleChannels(req, res, url, p)) return;
+  if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+  // 兜底其他 /v1/* EventSource，避免误回 application/json 中断桌面端连接。
   const wantsSse = req.headers.accept?.includes("text/event-stream");
-  if (p === "/v1/code/sessions/watch" || p.startsWith("/v1/code/sessions/watch") ||
-      (wantsSse && /^\/v1\//.test(p))) {
+  if (wantsSse && /^\/v1\//.test(p)) {
     res.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-store",
@@ -1398,7 +1677,7 @@ function mockApi(req, res, url) {
   if (/\/marketplaces\//.test(p)) {
     return json(res, { ...pageShape, marketplaces: [] });
   }
-  if (method === "GET" && p === "/api/frame/types") return json(res, { ...pageShape, types: [] });
+  // /api/frame/* 已由 artifactService.handleFrameApi 处理；这里只兜未知子路径。
   if (p.startsWith("/api/frame/")) return json(res, pageShape);
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/plugins\/registry$/.test(p)) return json(res, { data: [] });
   // 客户端按 plugin id 读取元数据字典，每个值都必须是对象。
@@ -1454,7 +1733,7 @@ function mockApi(req, res, url) {
       try { base = JSON.parse(fs.readFileSync(path.join(POC_MOCK, "bootstrap.json"), "utf8")).current_user_access ?? base; } catch {}
     }
     return jsonWithActiveOrg(res, {
-      ...base,
+      ...applyArtifactAccess(base),
       has_access: true,
       can_access: true,
       status: "allowed",
@@ -1496,11 +1775,6 @@ function mockApi(req, res, url) {
   }
   if (p === "/api/organizations") {
     return jsonWithActiveOrg(res, { organizations: [ORG], data: [ORG], items: [ORG] });
-  }
-  if (/\/skills\/download-dot-skill-file/.test(p)) {
-    // 技能内容在 Anthropic 服务器上，本地拿不到。列表里已经都标成未启用（offlineSkills），
-    // 用户手动打开时回一个明确的 404，而不是 204 空体（Claude 会报「Response body is null」）。
-    return json(res, { type: "error", error: { type: "not_found_error", message: "本地模式没有这个技能的内容" } }, 404);
   }
   // 登录后组织选择页的数据源；item 的 uuid 要放在客户端读的位置（否则 join 打成 /undefined/join）
   if (p === "/api/organizations/discoverable") {
@@ -1553,8 +1827,11 @@ function mockApi(req, res, url) {
           ? body.uuid
           : crypto.randomUUID();
         const conv = ensureConv(requestedId);
-        if (projectApi.has(body.project_uuid)) {
-          conv.project_uuid = body.project_uuid;
+        const targetProjectId = typeof body.project_uuid === "string" && body.project_uuid
+          ? body.project_uuid
+          : (typeof body.chat_project_id === "string" ? body.chat_project_id : "");
+        if (projectApi.has(targetProjectId)) {
+          conv.project_uuid = targetProjectId;
           stateStore.flush();
         }
         if (typeof body.name === "string" && body.name.trim()) {
@@ -1882,7 +2159,7 @@ function serveDocShell(req, res, url) {
     const cached = addExtensions(shell);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
-      "content-length": cached.length,
+      "content-length": Buffer.byteLength(cached),
       "cache-control": "no-store",
     });
     return res.end(cached);
@@ -2003,8 +2280,26 @@ function forwardGateway(req, res, requestPath, raw) {
   let identity = null;
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
+    const cliSid = requestSessionId(req.headers, raw);
+    const overrideModel = remoteBridge.resolveModelOverride(cliSid);
+    let nextRaw = raw;
+    if (overrideModel) {
+      try {
+        const parsed = JSON.parse(raw.toString("utf8"));
+        if (parsed && typeof parsed === "object") {
+          const prevModel = parsed.model || "";
+          const friendly = runtime.modelNames?.[overrideModel]?.name || overrideModel;
+          parsed.model = overrideModel;
+          if (parsed.system) {
+            parsed.system = rewriteSystemModelHint(parsed.system, overrideModel, friendly);
+          }
+          nextRaw = Buffer.from(JSON.stringify(parsed));
+          log(`remote model override (${cliSid || "single"}): ${prevModel} -> ${overrideModel} (${friendly})`);
+        }
+      } catch {}
+    }
     try {
-      const prepared = prepareGatewayRequest(runtime, raw);
+      const prepared = prepareGatewayRequest(overrideModel ? { ...runtime, model: overrideModel } : runtime, nextRaw);
       body = prepared.body;
       const asked = prepared.requested;
       if (asked && asked !== prepared.forwarded &&
@@ -2020,12 +2315,16 @@ function forwardGateway(req, res, requestPath, raw) {
     "x-api-key": runtime.key, authorization: `Bearer ${runtime.key}`,
   };
   for (const key of ["proxy-connection", "accept-encoding", "connection", "cookie", "transfer-encoding"]) delete headers[key];
+  const beta = gatewayBetaHeader(headers["anthropic-beta"], runtime.key);
+  if (beta) headers["anthropic-beta"] = beta;
+  else delete headers["anthropic-beta"];
   const up = gatewayRequest(target, {
     hostname: target.hostname, port: target.port || (target.protocol === "https:" ? 443 : 80),
     path: target.pathname + target.search, method: req.method, headers, timeout: 300000,
   }, (response) => {
     if (!identity) {
       res.writeHead(response.statusCode, response.headers);
+      response.on("error", () => res.destroy());
       response.pipe(res);
       return;
     }
@@ -2037,6 +2336,7 @@ function forwardGateway(req, res, requestPath, raw) {
     json(res, { type: "error", error: { type: "api_error", message: "Local gateway unavailable" } }, 502);
   });
   req.once("aborted", () => up.destroy());
+  res.once("close", () => { if (!res.writableEnded) up.destroy(); });
   up.end(body);
 }
 
@@ -2174,6 +2474,13 @@ const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive:
  * 只开系统代理（没开 TUN）时直连会被上游按地区拒绝。其余情况和以前一样直连。
  */
 function gatewayRequest(target, options, callback) {
+  if (runtime.apiFormat === "openai_responses" && options.method === "POST" && /\/v1\/messages$/.test(target.pathname)) {
+    return responsesRequest(runtime, options, callback, rawGatewayRequest);
+  }
+  return rawGatewayRequest(target, options, callback);
+}
+
+function rawGatewayRequest(target, options, callback) {
   if (!UPSTREAM_PROXY || isLocalNetworkHost(target.hostname)) {
     return (target.protocol === "https:" ? https : http).request(options, callback);
   }
@@ -2210,7 +2517,16 @@ function isHtmlResponse(status, headers) {
     !headers["content-encoding"];
 }
 
+// downloads.claude.ai 不可达时的短时熔断：避免桌面版重连 3 次卡住 Binary preflight 90 秒才回退到本地已装 CLI。
+let claudeReleaseUnreachableUntil = 0;
+
 function proxyUpstream(req, res, url) {
+  const isClaudeRelease = url.hostname === "downloads.claude.ai" && url.pathname.startsWith("/claude-code-releases/");
+  if (isClaudeRelease && Date.now() < claudeReleaseUnreachableUntil) {
+    res.writeHead(502, upstreamFailureHeaders(req));
+    res.end("upstream unavailable (fast fallback)\n");
+    return;
+  }
   const cacheKey = `${url.host}${url.pathname}${url.search}`;
   const cp = cachePathFor(cacheKey);
   const metaPath = `${cp}.json`;
@@ -2236,9 +2552,13 @@ function proxyUpstream(req, res, url) {
       path: target.pathname + target.search,
       method: req.method,
       headers,
-      timeout: 20000,
+      timeout: isClaudeRelease ? 5000 : 20000,
     },
     (up) => {
+      if (isClaudeRelease) {
+        claudeReleaseUnreachableUntil = 0;
+        upstreamReq.setTimeout(0);
+      }
       if (!canCache) {
         // 边收边转：Claude Code 安装包（上百 MB）、Cowork 虚拟机镜像（GB 级）以前要整个读进内存才开始回，
         // 下载器在这段时间收不到一个字节，空闲超时（IDLE_TIMEOUT）就放弃了。
@@ -2274,12 +2594,20 @@ function proxyUpstream(req, res, url) {
       });
     },
   );
+  upstreamReq.on("socket", (socket) => {
+    if (socket.__claudeLocalErrorGuarded) return;
+    socket.__claudeLocalErrorGuarded = true;
+    socket.on("error", () => {});
+  });
   upstreamReq.on("timeout", () => upstreamReq.destroy(new Error("upstream timeout")));
   upstreamReq.on("error", (err) => {
     if (res.headersSent) {
       // 已经开始转发了，没法再换成兜底响应；断开让客户端知道没收全。
       log(`UPSTREAM FAIL ${url.pathname} (mid-stream): ${err.message}`);
       return res.destroy();
+    }
+    if (isClaudeRelease) {
+      claudeReleaseUnreachableUntil = Date.now() + 60_000;
     }
     if (serveCachedStaticAsset(req, res, url)) return;
     // 动态接口不能回放其它会话的缓存；文档仍沿用本地外壳兜底。
@@ -2334,6 +2662,11 @@ function publicPluginDirectory(req, res, url) {
       up.on("close", () => { if (!up.complete) res.destroy(); });
     },
   );
+  upstreamReq.on("socket", (socket) => {
+    if (socket.__claudeLocalErrorGuarded) return;
+    socket.__claudeLocalErrorGuarded = true;
+    socket.on("error", () => {});
+  });
   upstreamReq.on("timeout", () => upstreamReq.destroy(new Error("upstream timeout")));
   upstreamReq.on("error", () => (res.headersSent ? res.destroy() : empty()));
   upstreamReq.end();
@@ -2616,11 +2949,23 @@ function pluginApi(req, res, url, p) {
     json(res, { plugins: enabledOnly ? installed().map((entry) => pluginRecord(entry, true)) : [], has_more: false });
     return true;
   }
-  // 「您的插件」：只接按种类查插件的那种读法，其余（skill、分组）留给通用的空列表。
-  if (method === "GET" && route === "library/mine" && url.searchParams.get("kind") === "plugin" &&
-      !url.searchParams.has("group_by_kind")) {
-    json(res, { items: installed().map(libraryItem), next_cursor: null });
-    return true;
+  // 「您的插件 / Skills → 我的」：支持按 plugin、skill 或组合筛选；group_by_kind 交由通用空列表处理。
+  if (method === "GET" && route === "library/mine" && !url.searchParams.has("group_by_kind")) {
+    const kinds = url.searchParams.getAll("kind").map((k) => k.trim().toLowerCase()).filter(Boolean);
+    const wantPlugins = kinds.length === 0 || kinds.includes("plugin");
+    const wantSkills = kinds.length === 0 || kinds.includes("skill");
+    if (wantPlugins || wantSkills) {
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const source = url.searchParams.get("source") ?? "";
+      const pluginItems = wantPlugins
+        ? installed()
+            .filter((entry) => !q || [entry.name, entry.slug, entry.summary].some((text) => String(text ?? "").toLowerCase().includes(q)))
+            .map(libraryItem)
+        : [];
+      const skillItems = wantSkills ? skillService.libraryMineItems({ q, source }) : [];
+      json(res, { items: [...skillItems, ...pluginItems], next_cursor: null });
+      return true;
+    }
   }
   // 组织目录：合并式插件页的「您的插件」、搜索、连接器详情页（按 id 查）都读它。
   if (method === "GET" && route === "directory/plugins") {
@@ -2723,6 +3068,18 @@ function pluginApi(req, res, url, p) {
 // ── 请求处理 ─────────────────────────────────────────────────
 const demoHtml = MODE === "demo" ? fs.readFileSync(path.join(here, "demo", "index.html")) : null;
 
+// Artifacts MCP 鉴权闸：挡住内容子域与外部浏览器 Origin，主站同源与本机 CLI 放行。
+function serveArtifactsMcp(req, res, url, hostName) {
+  if (/(^|\.)claudeusercontent\.com$/i.test(hostName)) {
+    return json(res, { error: "not_found" }, 404);
+  }
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+  if (origin && !/^https:\/\/(?:www\.)?claude\.(?:ai|com)\/?$/i.test(origin)) {
+    return json(res, { error: "origin_not_allowed" }, 403);
+  }
+  return artifactService.handleMcp(req, res);
+}
+
 function handle(req, res, hostHeader) {
   const host = hostHeader || "claude.ai";
   const url = new URL(req.url, `https://${host}`);
@@ -2731,6 +3088,37 @@ function handle(req, res, hostHeader) {
 
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
+
+  // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
+  if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
+    return serveArtifactsMcp(req, res, url, hostName);
+  }
+  // 作品内容子域：<uuid>.claudeusercontent.com 的 _f/<ver>/*、_runtime/* 与 sandbox raw 预览。
+  if (/(^|\.)claudeusercontent\.com$/i.test(hostName)) {
+    return artifactService.handleFrameHost(req, res, url, hostName);
+  }
+  // 本地 Artifact 元数据接口；raw 预览只在内容子域提供，主站返回 404。
+  if (isMainClaudeHost && url.pathname.startsWith("/__claude_local/artifacts")) {
+    if (artifactService.handleLocalApi(req.method, url, req, res)) return;
+    if (/^\/__claude_local\/artifacts\/[^/]+\/raw$/.test(url.pathname)) {
+      return json(res, { error: "not_found" }, 404);
+    }
+  }
+  // 回落到 app.asar resources/frame/shell/ 时的静态资源。
+  if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
+    if (artifactService.serveShellAsset(res, url.pathname)) return;
+  }
+  // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  if (
+    isMainClaudeHost &&
+    (req.method === "GET" || req.method === "HEAD") &&
+    /^\/(?:code\/(?:artifact|frame)|artifact)\/[0-9A-Za-z_-]{8,36}$/.test(url.pathname) &&
+    (url.searchParams.get("product") === "viewer" ||
+      req.headers["sec-fetch-dest"] === "iframe" ||
+      url.pathname.startsWith("/artifact/"))
+  ) {
+    return artifactService.serveViewerShell(req, res, url);
+  }
   if (MODE === "mock" && req.method === "GET" &&
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
       /^\/api\/(?:organizations\/[^/]+\/)?model_selector\/[^/]+\/?$/.test(url.pathname)) {
@@ -2809,7 +3197,13 @@ function handle(req, res, hostHeader) {
 
   const officialResourcePath = (() => {
     // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
-    if (!useOfficialShell || !["GET", "HEAD"].includes(req.method)) return null;
+    if (!["GET", "HEAD"].includes(req.method)) return null;
+    if (!useOfficialShell) {
+      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
+      if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
+      if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
+      return officialAssets.read(url.pathname) ? url.pathname : null;
+    }
     const mapI18nPath = (pathname) => {
       const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
       if (!match) return pathname;
@@ -2921,6 +3315,20 @@ function handle(req, res, hostHeader) {
     }
   }
 
+  // isolated-segment.html / sealed-entry.html：a.claude.ai 的分析像素 iframe，本地回空文档防 302。
+  if (MODE === "mock" && /^\/(?:isolated-segment|sealed-entry)\.html$/.test(url.pathname) &&
+      /(^|\.)claude\.(ai|com)$/i.test(hostName)) {
+    const stub = '<!doctype html><html lang="en"><head><meta charset="UTF-8">' +
+      '<title>segment</title><style>html,body{margin:0;padding:0;background:transparent}</style>' +
+      "</head><body></body></html>";
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-length": Buffer.byteLength(stub),
+      "cache-control": "no-store",
+    });
+    return res.end(stub);
+  }
+
   // 只有主站 claude.ai/claude.com 本身走 mock；其余子域（downloads/assets-proxy 等）
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
   if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
@@ -2938,6 +3346,12 @@ function handle(req, res, hostHeader) {
           const authCode = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
           try {
             const j = JSON.parse(raw.toString("utf8"));
+            if (typeof j.scope === "string" && j.scope.trim()) {
+              if (OAUTH_CODE_SCOPES.size >= 64) {
+                OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
+              }
+              OAUTH_CODE_SCOPES.set(authCode, j.scope.trim());
+            }
             const rt = String(j.redirect_uri || "claude://oauth/callback");
             const sep = rt.includes("?") ? "&" : "?";
             const loc = `${rt}${sep}code=${authCode}${j.state ? `&state=${encodeURIComponent(j.state)}` : ""}`;
@@ -2947,10 +3361,20 @@ function handle(req, res, hostHeader) {
           }
         });
       }
+      if (req.method === "POST" && url.pathname === "/v1/oauth/token/revoke") {
+        return readBody(req, () => json(res, {}));
+      }
       if (req.method === "POST" && url.pathname === "/v1/oauth/token") {
         return readBody(req, (raw) => {
           let scope;
-          try { scope = JSON.parse(raw.toString("utf8")).scope; } catch {}
+          try {
+            const body = JSON.parse(raw.toString("utf8"));
+            scope = typeof body.scope === "string" && body.scope.trim() ? body.scope.trim() : undefined;
+            if (!scope && typeof body.code === "string" && OAUTH_CODE_SCOPES.has(body.code)) {
+              scope = OAUTH_CODE_SCOPES.get(body.code);
+              OAUTH_CODE_SCOPES.delete(body.code);
+            }
+          } catch {}
           return json(res, {
             access_token: "local-access-" + crypto.randomUUID(),
             refresh_token: "local-refresh-" + crypto.randomUUID(),
@@ -2960,11 +3384,64 @@ function handle(req, res, hostHeader) {
           });
         });
       }
-      // oauth profile：authorize 后的身份确认
+      // oauth profile / account：authorize 后的身份与订阅档位确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
         return json(res, {
           account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: ACCOUNT.name },
-          organization: { uuid: ORG.uuid, name: ORG.name },
+          organization: {
+            uuid: ORG.uuid,
+            name: ORG.name,
+            organization_type: plan.analytics,
+            rate_limit_tier: plan.rateLimitTier,
+          },
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/api/oauth/account") {
+        return json(res, {
+          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: ACCOUNT.name },
+          memberships: BOOTSTRAP.memberships,
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/api/oauth/validate") {
+        return readBody(req, () => json(res, { valid: true }));
+      }
+      if (req.method === "GET" && url.pathname === "/api/claude_code_penguin_mode") {
+        return json(res, { enabled: false });
+      }
+      if (req.method === "GET" && url.pathname === "/api/claude_code_grove") {
+        return json(res, { grove_enabled: false });
+      }
+      if (req.method === "GET" && /^\/api\/oauth\/organizations\/[^/]+\/referral\/eligibility$/.test(url.pathname)) {
+        return json(res, { eligible: false });
+      }
+      if (req.method === "GET" && /^\/api\/claude_cli\/bootstrap/.test(url.pathname)) {
+        return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
+      }
+      if (/^\/api\/claude_cli\//.test(url.pathname)) {
+        return json(res, { settings: {}, config: {}, enabled: true, data: [], items: [], sessions: [], environments: [] });
+      }
+      if (artifactService.handleFrameApi(req.method, url, req, res)) return;
+      if (/^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
+          /^\/api\/frame\//.test(url.pathname) || (req.method === "GET" && url.pathname === "/api/artifacts/mcp")) {
+        return readBody(req, () => {
+          if (/^\/api\/eval(?:-authed)?\//.test(url.pathname)) {
+            return json(res, REMOTE_CONTROL_ENABLED
+              ? {
+                  status: 200,
+                  features: {
+                    tengu_ccr_bridge: { defaultValue: true },
+                    tengu_ccr_bridge_multi_session: { defaultValue: true },
+                  },
+                }
+              : {});
+          }
+          if (url.pathname === "/api/directory/server-urls") {
+            return json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
+          }
+          if (/^\/api\/frame\/[^/]+$/.test(url.pathname)) {
+            return json(res, { error: "not_found", message: "Frame not found" }, 404);
+          }
+          json(res, {});
         });
       }
       if (req.method === "GET" && url.pathname === "/api/directory/plugins") {
@@ -3007,6 +3484,18 @@ function handle(req, res, hostHeader) {
       if (req.method === "POST" && url.pathname === "/v1/messages") {
         return readBody(req, (raw) => forwardGateway(req, res, url.pathname + url.search, raw));
       }
+      if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
+      if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
+        return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
+      }
+      if (req.method === "POST" && url.pathname === "/v1/code/mcp-config/prewarm") {
+        return readBody(req, () => json(res, {}));
+      }
+      if (req.method === "GET" && url.pathname === "/v1/code/repository-trust") {
+        return json(res, { repositories: [] });
+      }
+      if (/^\/v1\/code\/github\//.test(url.pathname)) return json(res, { installations: [] });
     }
     // 非主站域（downloads/assets-proxy 等）：统一走 proxyUpstream，
     // 保留原始主机、写穿缓存、UPSTREAM_MAP 可重定向到本地 fixture。
@@ -3069,7 +3558,7 @@ function handle(req, res, hostHeader) {
     const shell = addExtensions(TEMPLATE_SHELL);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
-      "content-length": shell.length,
+      "content-length": Buffer.byteLength(shell),
       "cache-control": "no-store",
       ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies() } : {}),
     });
@@ -3108,7 +3597,7 @@ function handle(req, res, hostHeader) {
     return;
   }
 
-  const isApi = url.pathname.startsWith("/api/");
+  const isApi = url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/");
   if (isApi) {
     if (MODE === "demo" || MODE === "mock") return mockApi(req, res, url);
   }
@@ -3395,6 +3884,21 @@ const outer = http.createServer((req, res) => {
   if (req.method === "POST" && u.pathname === "/v1/messages") {
     return readBody(req, fwd);
   }
+  // Artifacts & Code Projects：CLI/Code 直连本机端口时也可使用（外层已过 Bearer 鉴权）。
+  if (req.method === "POST" && u.pathname === "/api/artifacts/mcp") {
+    return serveArtifactsMcp(req, res, u, (u.hostname || "127.0.0.1").toLowerCase());
+  }
+  if ((req.method === "GET" || req.method === "HEAD") && u.pathname.startsWith("/__claude_local/artifacts")) {
+    if (artifactService.handleLocalApi(req.method, u, req, res)) return;
+    if (/^\/__claude_local\/artifacts\/[^/]+\/raw$/.test(u.pathname)) return json(res, { error: "not_found" }, 404);
+  }
+  if (artifactService.handleFrameApi(req.method, u, req, res)) return;
+  if (projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
+  if (req.method === "GET" && u.pathname === "/__codex_claude_local/remote") {
+    const info = remoteBridge.pairingInfo();
+    return json(res, info ? { enabled: true, ...info } : { enabled: false });
+  }
+  if (remoteBridge.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
   // 会话 apiHost=127.0.0.1:8899 时，托管设置/policy 也会打到这里：本地 mock，别转 magpie
   if (/^\/api\/claude_cli\/bootstrap/.test(u.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
@@ -3421,8 +3925,8 @@ const outer = http.createServer((req, res) => {
 });
 
 const MITM_HOSTS = runtime.managed
-  ? /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/i
-  : /(^|\.)(claude\.ai|claude\.com|anthropic\.com|ccbobi\.com)$/i;
+  ? /(^|\.)(claude\.ai|claude\.com|anthropic\.com|claudeusercontent\.com)$/i
+  : /(^|\.)(claude\.ai|claude\.com|anthropic\.com|claudeusercontent\.com|ccbobi\.com)$/i;
 
 const PASS_THROUGH_CONNECT_TIMEOUT_MS = 15_000;
 
@@ -3535,6 +4039,9 @@ function shutdown() {
   clearTimeout(readyWriteTimer);
   stateStore.flush();
   backendHost?.stopAll();
+  frameAssets?.close();
+  officialAssets?.close();
+  remoteBridge.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();
