@@ -71,8 +71,6 @@ fn respond<T>(result: anyhow::Result<(UpstreamBook, T)>, message: impl FnOnce(T)
     }
 }
 
-
-
 #[tauri::command]
 pub fn claude_mom_load() -> CommandResult<BookPayload> {
     match load() {
@@ -204,17 +202,24 @@ pub fn claude_mom_official_models() -> CommandResult<OfficialModelsPayload> {
 /// 原生听写开关：只改 Claude 的「原生听写」，转写用本机 SenseVoice。返回最新的 Claude 状态。
 #[tauri::command]
 pub async fn claude_mom_set_voice(enabled: bool) -> CommandResult<Value> {
+    #[cfg(any(target_os = "linux", not(feature = "dictation")))]
+    if enabled {
+        return failed(claude_local::dictation::UNAVAILABLE, json!({}));
+    }
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut config = claude_local::status()?.config;
-        config.voice_input = enabled;
-        claude_local::configure(config)
+        claude_local::configure_patch(
+            [("voiceInput".into(), json!(enabled))]
+                .into_iter()
+                .collect(),
+        )
+        .map(status_payload)
     })
     .await
     .unwrap_or_else(|error| Err(anyhow::anyhow!("{error}")));
     match result {
-        Ok(status) => ok(
+        Ok(payload) => ok(
             if enabled { "原生听写已打开，重新启动 Claude 后在输入框里能看到麦克风。" } else { "原生听写已关闭。" },
-            serde_json::to_value(status).unwrap_or_default(),
+            payload,
         ),
         Err(error) => failed(&format!("{error:#}"), json!({})),
     }
@@ -222,19 +227,53 @@ pub async fn claude_mom_set_voice(enabled: bool) -> CommandResult<Value> {
 
 // ── Claude 本身：状态、设置、动作（转给 claude-local） ─────────────────────────
 
+#[derive(Serialize)]
+struct StatusPayload {
+    #[serde(flatten)]
+    status: claude_local::ClaudeLocalStatus,
+    capabilities: claude_local::ClaudeLocalCapabilities,
+}
+
+fn status_payload(
+    (status, capabilities): (
+        claude_local::ClaudeLocalStatus,
+        claude_local::ClaudeLocalCapabilities,
+    ),
+) -> Value {
+    json!(StatusPayload {
+        status,
+        capabilities
+    })
+}
+
+#[tauri::command]
+pub fn claude_mom_platform() -> &'static str {
+    std::env::consts::OS
+}
+
 #[tauri::command]
 pub async fn claude_local_status() -> CommandResult<Value> {
-    match tauri::async_runtime::spawn_blocking(claude_local::status).await {
-        Ok(Ok(status)) => ok("Claude 状态已读取。", serde_json::to_value(status).unwrap_or_default()),
+    match tauri::async_runtime::spawn_blocking(|| {
+        claude_local::status_with_capabilities().map(status_payload)
+    })
+    .await
+    {
+        Ok(Ok(payload)) => ok("Claude 状态已读取。", payload),
         Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
         Err(error) => failed(&format!("Claude 状态读取失败：{error}"), json!({})),
     }
 }
 
 #[tauri::command]
-pub async fn claude_local_configure(config: claude_local::ClaudeLocalSettings) -> CommandResult<Value> {
-    match tauri::async_runtime::spawn_blocking(move || claude_local::configure(config)).await {
-        Ok(Ok(status)) => ok("设置已保存。", serde_json::to_value(status).unwrap_or_default()),
+pub async fn claude_local_configure_patch(
+    patch: serde_json::Map<String, Value>,
+) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        claude_local::configure_patch(patch).map(status_payload)
+    })
+    .await
+    {
+        Ok(Ok(payload)) => ok("设置已保存。", payload),
         Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
         Err(error) => failed(&format!("保存设置失败：{error}"), json!({})),
     }
@@ -242,17 +281,26 @@ pub async fn claude_local_configure(config: claude_local::ClaudeLocalSettings) -
 
 #[tauri::command]
 pub async fn claude_local_action(action: String) -> CommandResult<Value> {
+    #[cfg(not(target_os = "linux"))]
     if action == "stop" {
         crate::takeover::pause_after_manual_stop();
     }
-    match tauri::async_runtime::spawn_blocking(move || claude_local::perform(&action)).await {
-        Ok(Ok(result)) => ok(&result.message, serde_json::to_value(result.status).unwrap_or_default()),
-        Ok(Err(error)) => {
-            let status = claude_local::status().ok().and_then(|status| serde_json::to_value(status).ok());
-            failed(&format!("{error:#}"), status.unwrap_or_else(|| json!({})))
+    tauri::async_runtime::spawn_blocking(move || {
+        match claude_local::perform_with_capabilities(&action) {
+            Ok((result, capabilities)) => ok(
+                &result.message,
+                status_payload((result.status, capabilities)),
+            ),
+            Err(error) => {
+                let payload = claude_local::status_with_capabilities()
+                    .ok()
+                    .map(status_payload);
+                failed(&format!("{error:#}"), payload.unwrap_or_else(|| json!({})))
+            }
         }
-        Err(error) => failed(&format!("操作失败：{error}"), json!({})),
-    }
+    })
+    .await
+    .unwrap_or_else(|error| failed(&format!("操作失败：{error}"), json!({})))
 }
 
 #[tauri::command]
@@ -306,6 +354,9 @@ fn extensions_payload() -> ExtensionsPayload {
     ExtensionsPayload { extensions: claude_local::extensions::list() }
 }
 
+#[cfg(target_os = "linux")]
+const REFRESH_HINT: &str = "Linux 3p 模式不加载扩展。";
+#[cfg(not(target_os = "linux"))]
 const REFRESH_HINT: &str = "刷新 Claude 页面（Cmd/Ctrl+R）生效。";
 
 #[tauri::command]
@@ -333,6 +384,12 @@ pub async fn claude_local_extension_import(path: String) -> CommandResult<Extens
             let manifest = &imported.manifest;
             let message = match imported.replaced {
                 Some(old) => format!("已把「{}」从 {old} 更新到 {}。{REFRESH_HINT}", manifest.name, manifest.version),
+                #[cfg(target_os = "linux")]
+                None => format!(
+                    "已导入「{}」{}。{REFRESH_HINT}",
+                    manifest.name, manifest.version
+                ),
+                #[cfg(not(target_os = "linux"))]
                 None => format!("已导入「{}」{}，打开开关后{REFRESH_HINT}", manifest.name, manifest.version),
             };
             ok(&message, extensions_payload())
@@ -409,7 +466,7 @@ pub fn claude_local_extension_open_page(url: String) -> CommandResult<Value> {
     if !parsed.is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str() == Some("github.com")) {
         return failed("只能打开 GitHub 上的页面", json!({}));
     }
-    match std::process::Command::new(if cfg!(windows) { "explorer" } else { "/usr/bin/open" }).arg(&url).spawn() {
+    match claude_local::extensions::open_path(&url) {
         Ok(_) => ok("", json!({})),
         Err(error) => failed(&format!("打不开浏览器：{error}"), json!({})),
     }
@@ -417,22 +474,13 @@ pub fn claude_local_extension_open_page(url: String) -> CommandResult<Value> {
 
 // ── 本地听写模型 ─────────────────────────────────────────────────────────
 //
-// 命令始终注册：带 dictation 的构建真正下载/识别，关掉时返回「不可用」，界面按
-// ClaudeStatus.dictationSupported 隐藏入口。这样 invoke_handler 不用按 feature 分支。
+// 命令始终注册；没有听写功能的构建由降级接口返回「不可用」。
 
-#[cfg(feature = "dictation")]
 #[tauri::command]
 pub fn dictation_local_model_status() -> Value {
     claude_local::dictation::model_status()
 }
 
-#[cfg(not(feature = "dictation"))]
-#[tauri::command]
-pub fn dictation_local_model_status() -> Value {
-    json!({ "modelReady": false, "phase": "unavailable" })
-}
-
-#[cfg(feature = "dictation")]
 #[tauri::command]
 pub async fn download_dictation_local_model() -> CommandResult<Value> {
     match claude_local::dictation::prepare_model().await {
@@ -441,8 +489,40 @@ pub async fn download_dictation_local_model() -> CommandResult<Value> {
     }
 }
 
-#[cfg(not(feature = "dictation"))]
-#[tauri::command]
-pub async fn download_dictation_local_model() -> CommandResult<Value> {
-    failed("这个构建没有包含本地听写（用 MSVC 工具链构建才带 SenseVoice）。", json!({}))
+#[cfg(all(test, target_os = "linux"))]
+mod linux_ipc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_dictation_commands_keep_their_response_shapes() {
+        let state = dictation_local_model_status();
+        assert_eq!(
+            state,
+            json!({ "phase": "idle", "modelReady": false, "totalBytes": 0 })
+        );
+        for result in [
+            download_dictation_local_model().await,
+            claude_mom_set_voice(true).await,
+        ] {
+            let payload = serde_json::to_value(result).unwrap();
+            assert_eq!(payload["status"], "failed");
+            assert_eq!(payload["message"], claude_local::dictation::UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_remote_info_and_autostart_commands_return_disabled_shapes() {
+        let remote = serde_json::to_value(claude_local_remote_info().await).unwrap();
+        assert_eq!(remote["status"], "ok");
+        assert_eq!(remote["enabled"], false);
+        assert_eq!(remote["running"], false);
+
+        let autostart = serde_json::to_value(claude_mom_autostart_status()).unwrap();
+        assert_eq!(autostart["status"], "ok");
+        assert_eq!(autostart["supported"], false);
+        assert_eq!(autostart["enabled"], false);
+
+        let toggle = serde_json::to_value(claude_mom_set_autostart(true)).unwrap();
+        assert_eq!(toggle["status"], "failed");
+    }
 }
