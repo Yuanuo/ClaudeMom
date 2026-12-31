@@ -379,11 +379,15 @@ pub(in crate::backend) fn apply_real_profile(sets: &[ProfileSet], root: &Path, m
             state["applied"].as_bool() == Some(true),
             "Claude 本地模式切换状态文件不一致，请检查 {SWITCH_STATE_FILE}"
         );
-        // 旧版状态文件没有 mode 字段，都是完整功能模式（1p）。
-        if state["mode"].as_str().unwrap_or("1p") == mode {
-            return Ok(());
+        if state["complete"].as_bool() == Some(false) {
+            restore_real_profile(sets, root).context("恢复未完成的 Claude profile 切换")?;
+        } else {
+            // 旧版状态文件没有 mode 字段，都是完整功能模式（1p）。
+            if state["mode"].as_str().unwrap_or("1p") == mode {
+                return Ok(());
+            }
+            restore_real_profile(sets, root)?;
         }
-        restore_real_profile(sets, root)?;
     }
     private_dir(root)?;
     let mut original = serde_json::Map::new();
@@ -394,22 +398,15 @@ pub(in crate::backend) fn apply_real_profile(sets: &[ProfileSet], root: &Path, m
         }
         match fs::read(&config_path) {
             Ok(bytes) => {
-                let mut config: Value = serde_json::from_slice(&bytes)
+                let config: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?;
                 let obj = config
-                    .as_object_mut()
+                    .as_object()
                     .context("Claude 配置必须是 JSON 对象")?;
                 original.insert(
                     key,
                     obj.get("deploymentMode").cloned().unwrap_or(Value::Null),
                 );
-                if obj.get("deploymentMode").and_then(Value::as_str) != Some(mode) {
-                    obj.insert("deploymentMode".into(), json!(mode));
-                    crate::fsutil::atomic_write(
-                        &config_path,
-                        &serde_json::to_vec_pretty(&config)?,
-                    )?;
-                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 original.insert(key, Value::Null);
@@ -432,22 +429,58 @@ pub(in crate::backend) fn apply_real_profile(sets: &[ProfileSet], root: &Path, m
             libraries.push((library, backup));
         }
     }
-    let mut moved = Vec::new();
-    for (library, backup) in libraries {
-        fs::rename(&library, &backup)
-            .with_context(|| format!("无法挪开 {}", library.display()))?;
-        moved.push(json!({
+    let moved: Vec<Value> = libraries
+        .iter()
+        .map(|(library, backup)| json!({
             "target": library.to_string_lossy(),
             "backup": backup.to_string_lossy(),
-        }));
-    }
-    let state = json!({
+        }))
+        .collect();
+    let prepared_state = json!({
         "applied": true,
+        "complete": false,
         "mode": mode,
         "deploymentMode": Value::Object(original),
-        "configLibraryBackups": Value::Array(moved),
+        "configLibraryBackups": Value::Array(moved.clone()),
     });
-    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&state)?)?;
+    // 先写恢复日志，再进行任何配置或目录变更。进程崩溃时下次启动可以继续回滚。
+    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&prepared_state)?)?;
+
+    let apply_result = (|| -> Result<()> {
+        for config_path in desktop_config_paths(sets) {
+            let bytes = match fs::read(&config_path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut config: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?;
+            let obj = config
+                .as_object_mut()
+                .context("Claude 配置必须是 JSON 对象")?;
+            if obj.get("deploymentMode").and_then(Value::as_str) != Some(mode) {
+                obj.insert("deploymentMode".into(), json!(mode));
+                crate::fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+            }
+        }
+        for (library, backup) in &libraries {
+            fs::rename(library, backup)
+                .with_context(|| format!("无法挪开 {}", library.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = apply_result {
+        let rollback = restore_real_profile(sets, root);
+        return match rollback {
+            Ok(()) => Err(error.context("Claude profile 切换失败，已回滚")),
+            Err(rollback_error) => Err(anyhow::anyhow!(
+                "Claude profile 切换失败，回滚也失败：{error:#}; {rollback_error:#}"
+            )),
+        };
+    }
+    let mut complete_state = prepared_state;
+    complete_state["complete"] = json!(true);
+    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&complete_state)?)?;
     Ok(())
 }
 

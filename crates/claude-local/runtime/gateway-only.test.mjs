@@ -41,8 +41,11 @@ for (const [format, prefix] of [["anthropic", ""], ["openai_responses", "/v1"], 
   test("3p " + format + prefix + " isolates credentials, routes and state", (t) => exerciseGateway(t, format, prefix));
 }
 
-test("a four-module gateway serves all routes without a managed state file", (t) =>
+test("an isolated gateway serves all routes without a managed state file", (t) =>
   exerciseGateway(t, "anthropic", "", true));
+
+test("an isolated Responses gateway includes the WebP converter", (t) =>
+  exerciseGateway(t, "openai_responses", "/v1", true));
 
 async function startGatewayFixture(t, format, prefix, isolated) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-local-gateway-"));
@@ -77,9 +80,10 @@ async function startGatewayFixture(t, format, prefix, isolated) {
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString("utf8");
     requests.push({
       path: req.url, method: req.method, beta: req.headers["anthropic-beta"], key: req.headers["x-api-key"], bearer: req.headers.authorization,
-      body: JSON.parse(Buffer.concat(chunks)),
+      raw, body: JSON.parse(raw),
     });
     const completed = { id: "resp_fixture", model: "fixture-model", status: "completed",
       output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Hello" }] }],
@@ -103,7 +107,7 @@ async function startGatewayFixture(t, format, prefix, isolated) {
   if (isolated) {
     const gatewayDir = path.join(root, "gateway");
     await fs.mkdir(gatewayDir);
-    for (const name of ["proxy.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs"]) {
+    for (const name of ["proxy.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "webp.mjs", "webp-codec.wasm"]) {
       await fs.copyFile(new URL("./" + name, import.meta.url), path.join(gatewayDir, name));
     }
     proxy = path.join(gatewayDir, "proxy.mjs");
@@ -225,6 +229,52 @@ async function exerciseGateway(t, format, prefix, isolated = false) {
     if (format === "openai_responses") assert.ok(sent.body.input);
   }
   assert.equal(requests.length, 2);
+
+  const screenshot = { type: "image", source: { type: "base64", media_type: "image/webp",
+    data: "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=" } };
+  const replay = await fetch(endpoint + "/v1/messages", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ model: "fixture-model", max_tokens: 64, messages: [
+      { role: "user", content: [screenshot] }, { role: "assistant", content: "OK" },
+      { role: "user", content: "/compact" },
+    ] }),
+  });
+  assert.equal(replay.status, 200, await replay.text());
+  const replayed = requests.at(-1).body;
+  if (format === "anthropic") assert.deepEqual(replayed.messages[0].content[0], screenshot);
+  else assert.match(replayed.input[0].content[0].image_url, /^data:image\/jpeg;base64,\/9j\//);
+
+  // 3p 网关在 Anthropic 与 OpenAI Responses 两种协议下都会剔除计费头，仅 cch 不同时上游报文逐字节一致（#72）。
+  const promptBlock = { type: "text", text: "Stable system prompt", cache_control: { type: "ephemeral" } };
+  for (const [headerName, cch] of [["x-anthropic-billing-header", "11111"], ["x-anthropic-billing-hdr", "22222"]]) {
+    const res = await fetch(endpoint + "/v1/messages", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({
+        model: "fixture-model", max_tokens: 16,
+        system: [{ type: "text", text: `${headerName}: cc_version=2.1.355; cch=${cch};` }, promptBlock],
+        messages: [{ role: "user", content: "cache check" }],
+      }),
+    });
+    assert.equal(res.status, 200, await res.text());
+  }
+  const [cached1, cached2] = requests.slice(-2);
+  assert.equal(cached1.raw, cached2.raw);
+  if (format === "anthropic") assert.deepEqual(cached1.body.system, [promptBlock]);
+  else assert.equal(cached1.body.instructions, "Stable system prompt");
+
+  // system 只有计费头时，剔除后省略 system / instructions。
+  const billingOnly = await fetch(endpoint + "/v1/messages", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({
+      model: "fixture-model", max_tokens: 16,
+      system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355; cch=33333;" }],
+      messages: [{ role: "user", content: "only billing" }],
+    }),
+  });
+  assert.equal(billingOnly.status, 200, await billingOnly.text());
+  const onlySent = requests.at(-1).body;
+  if (format === "anthropic") assert.equal("system" in onlySent, false);
+  else assert.equal("instructions" in onlySent, false);
 
   // 拒绝隧道，验证 stdin 关闭后进程退出且用户文件未改变。
   const tunneled = await new Promise((resolve, reject) => {

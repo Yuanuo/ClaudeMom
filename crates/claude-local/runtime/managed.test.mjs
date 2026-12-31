@@ -65,7 +65,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
   const raw = body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
   const headers = {
     ...(raw ? { "content-type": type, "content-length": raw.length } : {}),
-    ...(!host && auth && pathname !== "/__codex_claude_local/health" ? { authorization: "Bearer test-local-gateway-token" } : {}),
+    ...(auth && pathname !== "/__codex_claude_local/health" ? { authorization: "Bearer test-local-gateway-token" } : {}),
     ...extraHeaders,
   };
   let agent;
@@ -106,8 +106,9 @@ async function request(instance, pathname, { host, body, type = "application/jso
 }
 
 async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
-  const ready = path.join(root, "ready.json");
-  const instanceId = `managed-test-${Date.now()}`;
+  // 代理收到请求后还会延迟回写就绪文件，不能让常驻实例覆盖临时实例的启动记录。
+  const instanceId = `managed-test-${crypto.randomUUID()}`;
+  const ready = path.join(root, `${instanceId}.json`);
   const child = spawn(process.execPath, [path.join(runtimeDir, "proxy.mjs"), "--port", "0", "--mode", "mock", "--log", "0", "--ca", caDir], {
     env: {
       ...process.env,
@@ -146,14 +147,14 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       if (receipt.instanceId === instanceId) {
         assert.equal(receipt.pid, child.pid);
         assert.ok(receipt.port > 0);
-        return { ...receipt, child, closed, output: () => output };
+        return { ...receipt, ready, child, closed, output: () => output };
       }
     } catch {}
     await delay(10);
   }
   child.kill("SIGTERM");
   await closed;
-  throw new Error("Managed fixture did not become ready");
+  throw new Error(`Managed fixture did not become ready: ${output}`);
 }
 
 async function stop(instance, signal = false) {
@@ -212,7 +213,7 @@ before(async () => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString("utf8");
-    received.push({ path: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+    received.push({ path: req.url, headers: req.headers, raw, body: raw ? JSON.parse(raw) : null });
     // 用最后一条用户消息挑选上游的「坏」行为，模拟各家网关不规范的回法。
     const last = raw ? JSON.parse(raw).messages?.at(-1)?.content : null;
     if (last === "case:http-401") {
@@ -251,6 +252,63 @@ after(async () => {
   await new Promise((resolve) => gateway?.close(resolve));
 });
 
+test("managed startup retries a temporarily locked ready file before any client connects", async () => {
+  const hook = path.join(root, "lock-ready.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === process.env.CLAUDE_LOCAL_READY_FILE) {
+        fs.renameSync = rename;
+        throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+      }
+      return rename(from, to);
+    };
+  `);
+  const instance = await start({ NODE_OPTIONS: `--require=${JSON.stringify(hook)}` });
+  try {
+    const health = await request(instance, "/__codex_claude_local/health");
+    assert.equal(health.json.instanceId, instance.instanceId);
+    assert.match(instance.output(), /EPERM/);
+    assert.doesNotMatch(instance.output(), /test-local-gateway-token/);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("installed templates skip cache enumeration while explicit recordings retain cached translations", async () => {
+  const runtimeDir = path.join(root, "cache-test-runtime");
+  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
+  const cache = path.join(runtimeDir, ".cache");
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, "locale.json"), JSON.stringify({ url: "claude.ai/i18n/s/zh-Hans.json?v=1", status: 200 }));
+  fs.writeFileSync(path.join(cache, "locale"), JSON.stringify({ message: "recorded" }));
+  const hook = path.join(root, "track-cache.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const list = fs.readdirSync;
+    fs.readdirSync = (dir, ...args) => {
+      if (require('node:path').basename(dir) === '.cache') fs.writeFileSync(dir + '.scanned', '1');
+      return list(dir, ...args);
+    };
+  `);
+  for (const explicit of [false, true]) {
+    const instance = await start({
+      NODE_OPTIONS: `--require=${JSON.stringify(hook)}`,
+      CLAUDE_LOCAL_CACHE_DIR: cache,
+      CLAUDE_LOCAL_RECORDED_DIR: explicit ? runtimeDir : "",
+    }, runtimeDir);
+    try {
+      assert.equal(fs.existsSync(`${cache}.scanned`), explicit);
+      const catalog = await request(instance, "/i18n/s/zh-Hans.json", { host: "claude.ai" });
+      assert.equal(catalog.json.message, explicit ? "recorded" : "translated");
+    } finally {
+      await stop(instance);
+    }
+  }
+});
+
 test("managed readiness reports an assigned port and health polling is not client traffic", async () => {
   const first = await request(service, "/__codex_claude_local/health");
   const second = await request(service, "/__codex_claude_local/health");
@@ -260,7 +318,7 @@ test("managed readiness reports an assigned port and health polling is not clien
   assert.equal(first.json.lastClientAt, null);
   assert.equal(second.json.lastClientAt, null);
   assert.equal(Object.hasOwn(first.json, "token"), false);
-  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, "ready.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(service.ready).mode & 0o777, 0o600);
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
@@ -706,7 +764,7 @@ async function tunnel(instance, target) {
   const socket = net.connect(instance.port, "127.0.0.1");
   socket.on("error", () => {});
   await once(socket, "connect");
-  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Authorization: Bearer test-local-gateway-token\r\n\r\n`);
   const [first] = await once(socket, "data");
   assert.match(first.toString("latin1"), /^HTTP\/1\.1 200 /);
   return socket;
@@ -727,6 +785,38 @@ async function waitFor(check, message) {
   }
   assert.fail(message);
 }
+
+test("invalid CONNECT ports fail only that request and leave the managed proxy reachable", async () => {
+  const instance = await start();
+  try {
+    for (const target of ["localhost:65536", "localhost:bad", "localhost:0"]) {
+      const connect = http.request({ host: "127.0.0.1", port: instance.port, method: "CONNECT", path: target });
+      connect.end();
+      const [response, socket] = await once(connect, "connect");
+      socket.destroy();
+      assert.equal(response.statusCode, 400);
+    }
+    const invalid = await request(instance, "/", { host: "claude.ai", extraHeaders: { host: "claude.ai:bad" } });
+    assert.equal(invalid.status, 400);
+    assert.equal((await request(instance, "/__codex_claude_local/health")).status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("managed CONNECT inner gateway routes require the local gateway token", async () => {
+  const instance = await start();
+  try {
+    for (const pathname of ["/v1/models", "/api/bootstrap", "/edge-api/bootstrap", "/api/account_profile", "/api/projects"]) {
+      const unauthorized = await request(instance, pathname, { host: "claude.ai", auth: false });
+      assert.equal(unauthorized.status, 403, pathname);
+    }
+    const authorized = await request(instance, "/v1/models", { host: "claude.ai" });
+    assert.equal(authorized.status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
 
 test("pass-through tunnels close both sides and never leave upstream sockets behind", async () => {
   // Claude 的非 claude 域名都经这里直通；之前 Claude 一侧 RST 断开时上游连接一直留着，越积越多。
@@ -793,7 +883,9 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
     socket.write("hello");
     assert.equal((await once(socket, "data"))[0].toString(), "hello");
     socket.destroy();
-    assert.deepEqual(connects, ["example.test:443"]);
+    const ipv6 = await tunnel(instance, "[2001:db8::1]:8443");
+    ipv6.destroy();
+    assert.deepEqual(connects, ["example.test:443", "[2001:db8::1]:8443"]);
 
     // Claude 等不及先关掉：本代理要同时取消发往出站代理的那条，不在后台继续等。
     const pending = net.connect(instance.port, "127.0.0.1");
@@ -840,7 +932,10 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     assert.equal(result.json.user.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
     assert.ok(result.headers["set-cookie"].some((cookie) => cookie.startsWith(`lastActiveOrg=${result.json.activeOrganization.uuid};`)));
     assert.deepEqual(result.json.model_selector_config.find((entry) => entry.id === "chat").models.map((model) => model.id), modelIds);
-    assert.ok(result.json.model_selector_config[0].models.every((model) => model.capabilities.mm_images === false));
+    for (const surface of ["chat", "cowork", "code"]) {
+      const { models } = result.json.model_selector_config.find((entry) => entry.id === surface);
+      assert.ok(models.every(({ capabilities }) => capabilities.mm_images === (surface !== "code") && capabilities.mm_pdf === (surface !== "code")));
+    }
   }
   const profile = await request(service, "/api/account_profile", { host: "claude.ai" });
   assert.equal(profile.json.privateFixture, undefined);
@@ -985,6 +1080,87 @@ test("gateway forwarding preserves the configured root, authentication and selec
   }
   const result = await request(service, "/v1/models");
   assert.deepEqual(result.json.data.map((entry) => entry.id), modelIds);
+});
+
+test("billing header blocks are stripped before forwarding so differing cch yields byte-identical upstream bodies (#72)", async () => {
+  const staticBlock = { type: "text", text: "You are a helpful coding assistant.", cache_control: { type: "ephemeral" } };
+  const userText = "x-anthropic-billing-header: cc_version=2.1.355; cch=keep-user-message;";
+  for (const [host, headerName] of [[undefined, "x-anthropic-billing-header"], ["api.anthropic.com", "x-anthropic-billing-hdr"]]) {
+    const first = await request(service, "/v1/messages", {
+      host,
+      body: {
+        model: modelIds[0],
+        system: [
+          { type: "text", text: `${headerName}: cc_version=2.1.355.abc; cc_entrypoint=cli; cch=11111;` },
+          staticBlock,
+        ],
+        messages: [{ role: "user", content: userText }],
+      },
+    });
+    const second = await request(service, "/v1/messages", {
+      host,
+      body: {
+        model: modelIds[0],
+        system: [
+          { type: "text", text: `${headerName}: cc_version=2.1.355.abc; cc_entrypoint=cli; cch=22222;` },
+          staticBlock,
+        ],
+        messages: [{ role: "user", content: userText }],
+      },
+    });
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const [call1, call2] = received.slice(-2);
+    assert.equal(call1.raw, call2.raw, `upstream bodies must be byte-identical (${headerName})`);
+    assert.deepEqual(call1.body.system, [staticBlock]);
+    assert.equal(call1.body.messages[0].content, userText);
+  }
+
+  // 上游使用官方 Anthropic OAuth 令牌时保留计费归因块。
+  const oauthInst = await start({ CLAUDE_LOCAL_GATEWAY_KEY: "sk-ant-oat01-real-oauth" });
+  try {
+    const billingBlock = { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355.abc; cch=99999;" };
+    const oauthRes = await request(oauthInst, "/v1/messages", {
+      extraHeaders: { authorization: "Bearer sk-ant-oat01-real-oauth" },
+      body: { model: modelIds[0], system: [billingBlock, staticBlock], messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(oauthRes.status, 200);
+    assert.deepEqual(received.at(-1).body.system, [billingBlock, staticBlock]);
+  } finally {
+    await stop(oauthInst);
+  }
+});
+
+test("Desktop OAuth on the main site preserves redirect state and scope across hosts (#64)", async () => {
+  // Desktop 19 从主窗口所在域发起授权，可能在另一域换票。
+  for (const [host, tokenHost] of [["claude.ai", "api.anthropic.com"], ["claude.com", "claude.com"]]) {
+    const endpoint = "/v1/oauth/local/authorize";
+    const probe = await request(service, endpoint, { host });
+    assert.equal(probe.json.session_stale_for_elevated_grant, false);
+    const state = "a+b & c";
+    const scope = "user:profile user:inference";
+    const auth = await request(service, endpoint, {
+      host, body: { redirect_uri: "claude://oauth/callback?client=desktop", state, scope },
+    });
+    const redirect = new URL(auth.json.redirect_uri);
+    assert.equal(redirect.searchParams.get("client"), "desktop");
+    assert.ok(auth.json.code);
+    assert.equal(redirect.searchParams.get("code"), auth.json.code);
+    assert.equal(redirect.searchParams.get("state"), state);
+    assert.equal(auth.json.state, state);
+    const token = await request(service, "/v1/oauth/token", {
+      host: tokenHost, body: { grant_type: "authorization_code", code: auth.json.code },
+    });
+    assert.equal(token.json.scope, scope);
+    assert.ok(token.json.access_token && token.json.refresh_token);
+    const revoke = await request(service, "/v1/oauth/token/revoke", { host, body: { token: token.json.access_token } });
+    assert.deepEqual(revoke.json, {});
+  }
+  const refresh = await request(service, "/v1/oauth/token", {
+    host: "claude.ai", body: { grant_type: "refresh_token" },
+  });
+  assert.ok(refresh.json.scope.includes("user:sessions:claude_code"));
+  assert.ok(refresh.json.created_at > 0);
 });
 
 test("Code OAuth beta header is stripped for API keys and local sessionKey encodes the local account UUID (#45)", async () => {
@@ -2153,6 +2329,138 @@ test("gateway aliases preserve the configured ID and only resolve unique window 
   }
 });
 
+test("gatewayBody strips billing headers narrowly for non-OAuth keys and preserves cache_control semantics (#72)", () => {
+  const apiConfig = { managed: true, model: "deepseek-chat", smallModel: "deepseek-chat", models: ["deepseek-chat"], key: "sk-ant-api03-regular" };
+  const oauthConfig = { ...apiConfig, key: "sk-ant-oat01-real-oauth" };
+  const run = (config, body) => gatewayBody(config, Buffer.from(JSON.stringify(body)));
+
+  // 数组形式：两种拼写均剔除，仅 cch 不同时序列化结果逐字节一致。
+  for (const headerName of ["x-anthropic-billing-header", "x-anthropic-billing-hdr"]) {
+    const promptBlock = { type: "text", text: "System prompt", cache_control: { type: "ephemeral" } };
+    const buf1 = run(apiConfig, {
+      model: "deepseek-chat",
+      system: [{ type: "text", text: `${headerName}: cc_version=2.1.355; cch=aaaa1;` }, promptBlock],
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const buf2 = run(apiConfig, {
+      model: "deepseek-chat",
+      system: [{ type: "text", text: `${headerName}: cc_version=2.1.355; cch=bbbb2;` }, promptBlock],
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.deepEqual(buf1, buf2);
+    assert.deepEqual(JSON.parse(buf1).system, [promptBlock]);
+  }
+
+  // 剔除后数组变空时省略 system 字段，避免发送空数组被上游拒收。
+  const emptyAfterStrip = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [{ type: "text", text: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=12345;" }],
+    messages: [{ role: "user", content: "hi" }],
+  }));
+  assert.equal("system" in emptyAfterStrip, false);
+
+  // 字符串形式：首行后还有正文时只删首行与紧邻空行；只有计费行时省略 system。
+  assert.equal(
+    JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;\n\nReal system prompt",
+      messages: [],
+    })).system,
+    "Real system prompt",
+  );
+  assert.equal(
+    JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=11111;\r\nLine 1\r\nLine 2",
+      messages: [],
+    })).system,
+    "Line 1\r\nLine 2",
+  );
+  assert.equal(
+    "system" in JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;\n",
+      messages: [],
+    })),
+    false,
+  );
+
+  // 窄匹配：用户消息、非开头的普通系统文本、缺冒号或相似前缀均不改动。
+  const untouchedMessages = [
+    { role: "user", content: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;" },
+    { role: "user", content: [{ type: "text", text: "x-anthropic-billing-hdr: cch=22222;" }] },
+  ];
+  const untouchedSystem = [
+    { type: "text", text: "Never emit x-anthropic-billing-header: cch=11111; in replies." },
+    { type: "text", text: "Intro line\nx-anthropic-billing-hdr: cch=22222;" },
+    { type: "text", text: "x-anthropic-billing-header without colon" },
+    { type: "text", text: "x-anthropic-billing-headers: different-name" },
+  ];
+  const narrow = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: untouchedSystem,
+    messages: untouchedMessages,
+  }));
+  assert.deepEqual(narrow.system, untouchedSystem);
+  assert.deepEqual(narrow.messages, untouchedMessages);
+
+  // 以头名开头但不是归因格式的说明文字整段保留；裸 \r 换行后的正文不丢。
+  for (const [system, expected] of [
+    ["x-anthropic-billing-header: never forward this header.", "x-anthropic-billing-header: never forward this header."],
+    ["x-anthropic-billing-header: cch=1; You are helpful.", "x-anthropic-billing-header: cch=1; You are helpful."],
+    ["x-anthropic-billing-header: cc_version=2.1.355; cch=1;\rLine 1\nLine 2", "Line 1\nLine 2"],
+  ]) {
+    assert.equal(JSON.parse(run(apiConfig, { model: "deepseek-chat", system, messages: [] })).system, expected);
+    assert.deepEqual(
+      JSON.parse(run(apiConfig, { model: "deepseek-chat", system: [{ type: "text", text: system }], messages: [] })).system,
+      [{ type: "text", text: expected }],
+    );
+  }
+
+  // 删掉的块即使带 cache_control，也不改动其余块的断点。
+  const leadingCc = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cch=1;", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "Plain block" },
+      { type: "text", text: "Cached block", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    messages: [],
+  }));
+  assert.deepEqual(leadingCc.system, [
+    { type: "text", text: "Plain block" },
+    { type: "text", text: "Cached block", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ]);
+  // 同块首行后带正文时保留块及其 cache_control。
+  const inlineBlock = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cch=1;\n\nKeep me", cache_control: { type: "ephemeral" } },
+    ],
+    messages: [],
+  }));
+  assert.deepEqual(inlineBlock.system, [
+    { type: "text", text: "Keep me", cache_control: { type: "ephemeral" } },
+  ]);
+
+  // 官方 Anthropic OAuth 令牌（sk-ant-oat...）：数组与字符串均原样保留。
+  const oauthArrayBody = {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;" },
+      { type: "text", text: "System prompt" },
+    ],
+    messages: [],
+  };
+  assert.deepEqual(JSON.parse(run(oauthConfig, oauthArrayBody)).system, oauthArrayBody.system);
+  const oauthStringBody = {
+    model: "deepseek-chat",
+    system: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=11111;\n\nSystem prompt",
+    messages: [],
+  };
+  assert.equal(JSON.parse(run(oauthConfig, oauthStringBody)).system, oauthStringBody.system);
+});
+
 test("native bootstrap models without a provider are dropped from every picker list", () => {
   const base = {
     CLAUDE_LOCAL_MANAGED: "1", CLAUDE_LOCAL_GATEWAY_URL: "https://localhost/gw/test/",
@@ -2632,12 +2940,383 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
     }
     // Built-in browser & Cowork browser
-    for (const id of ["17519066", "82412199", "519660009", "1310399734", "3990395613"]) {
-      assert.equal(f[id].value, true, `builtinBrowser flag ${id} should be on`);
+    for (const id of [
+      "17519066", "82412199", "519660009", "1310399734", "1856403889",
+      "3990395613", "3424452980", "1951152674", "373905672", "545063559",
+    ]) {
+      assert.equal(f[id]?.value, true, `builtinBrowser flag ${id} should be on`);
     }
     // Side sessions
     assert.equal(f["2371478310"].value, true);
     assert.equal(f["134538538"].value, true);
+  } finally {
+    await stop(inst);
+  }
+});
+
+test("builtinBrowser unlocks web flag, cowork_settings, site blocklist check, disables claude-in-chrome, and proxies plain HTTP (#71)", async () => {
+  const upstreamSeen = [];
+  const upstreamProxy = http.createServer((req, res) => {
+    upstreamSeen.push({ method: req.method, url: req.url, host: req.headers.host, hop: req.headers["x-hop"] });
+    if (req.url === "http://example.test/broken") {
+      res.writeHead(200, { "content-type": "text/plain", "content-length": 100 });
+      res.write("partial");
+      return setTimeout(() => res.destroy(), 50);
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.end("plain-http-proxied");
+  });
+  upstreamProxy.listen(0, "127.0.0.1");
+  await once(upstreamProxy, "listening");
+
+  // 官方匿名安全检查接口的替身：记录请求，按网址给出不同结果。
+  const siteChecks = [];
+  const siteCheck = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { url: address, ...levels } = JSON.parse(Buffer.concat(chunks));
+    siteChecks.push({ path: req.url, authorization: req.headers.authorization, cookie: req.headers.cookie, address, levels });
+    if (address.includes("down.test")) return res.writeHead(503).end("{}");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(address.includes("odd.test") ? {} : { category: address.includes("blocked.test") ? "category2" : "category0", org_policy: null }));
+  });
+  siteCheck.listen(0, "127.0.0.1");
+  await once(siteCheck, "listening");
+
+  const inst = await start({
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+    CLAUDE_LOCAL_UPSTREAM_MAP: JSON.stringify({ "releases.claude.com": `http://127.0.0.1:${siteCheck.address().port}` }),
+    CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
+  });
+  // 同时验证录制模板里 4112513247=false 与 blocked_by_org_tier 会被覆盖。
+  const tplDir = path.join(root, "builtin-browser-template");
+  fs.cpSync(path.join(root, "runtime"), tplDir, { recursive: true });
+  fs.writeFileSync(path.join(tplDir, "mock", ".codex-plus-template"), "");
+  fs.writeFileSync(path.join(tplDir, "mock", "bootstrap.json"), JSON.stringify({
+    org_growthbook: { hashing_algorithm: "djb2", features: { "4112513247": { defaultValue: false } } },
+    current_user_access: {
+      features: [
+        { feature: "cowork_browser_pane", status: "blocked_by_org_tier" },
+        { feature: "claude_browser_extension", status: "available" },
+      ],
+    },
+  }));
+  const tplInst = await start({
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    // 开关关闭时这些接口和以前一样返回空对象，不会向外查询网址。
+    for (const pathname of ["/api/organizations/local/cowork_settings", "/api/web/domain_info/browser_extension?domain=example.com"]) {
+      const off = await request(service, pathname, { host: "claude.ai" });
+      assert.equal(off.status, 200);
+      assert.deepEqual(off.json, {});
+    }
+
+    // 托管模式与录制模板模式均放行 web 开关、cowork_browser_pane、cowork_settings 并停用 claude-in-chrome。
+    for (const [label, target] of [["managed", inst], ["template", tplInst]]) {
+      const boot = await request(target, "/edge-api/bootstrap", { host: "claude.ai" });
+      assert.equal(boot.status, 200, label);
+      assert.deepEqual(boot.json.org_growthbook.features["4112513247"], { defaultValue: true }, `${label} web flag 4112513247`);
+      const byName = new Map(boot.json.current_user_access.features.map((item) => [item.feature, item.status]));
+      assert.equal(byName.get("cowork_browser_pane"), "available", `${label} cowork_browser_pane`);
+      assert.equal(byName.get("claude_browser_extension"), "blocked_by_entitlement", `${label} claude_browser_extension`);
+
+      const access = await request(target, "/api/bootstrap/local/current_user_access", { host: "claude.ai" });
+      assert.equal(access.status, 200, label);
+      const accessMap = new Map(access.json.features.map((item) => [item.feature, item.status]));
+      assert.equal(accessMap.get("cowork_browser_pane"), "available", `${label} access cowork_browser_pane`);
+      assert.equal(accessMap.get("claude_browser_extension"), "blocked_by_entitlement", `${label} access claude_browser_extension`);
+
+      const settings = await request(target, "/api/organizations/local/cowork_settings", { host: "claude.ai" });
+      assert.equal(settings.status, 200, label);
+      assert.equal(settings.json.browser_pane_enabled, true, `${label} cowork_settings`);
+    }
+
+    // 外站安全检查：转发到官方匿名接口，结果原样采用；不带凭据、不带网址里的账号和锚点。
+    const check = (address) => request(inst, "/api/web/url_hash_check/browser_extension", {
+      host: "claude.ai", extraHeaders: { authorization: "Bearer local-token", cookie: "sessionKey=local" },
+      body: { url: address, max_supported_category: 4, max_policy_tier: 1 },
+    });
+    const safe = await check("https://user:secret@www.baidu.com/s?wd=test#part");
+    assert.equal(safe.status, 200);
+    assert.deepEqual(safe.json, { domain: "www.baidu.com", category: "category0", org_policy: null });
+    assert.deepEqual(siteChecks, [{
+      path: "/api/web/url_hash_check/browser_extension?anonymous=1",
+      authorization: undefined, cookie: undefined, address: "https://www.baidu.com/s?wd=test",
+      levels: { max_supported_category: 4, max_policy_tier: 1 },
+    }]);
+    assert.equal((await check("https://blocked.test/")).json.category, "category2");
+    const byDomain = await request(inst, "/api/web/domain_info/browser_extension?domain=blocked.test&max_supported_category=4&max_policy_tier=1", { host: "claude.ai" });
+    assert.deepEqual(byDomain.json, { domain: "blocked.test", category: "category2", org_policy: null });
+    assert.deepEqual(siteChecks.at(-1).levels, { max_supported_category: 4, max_policy_tier: 1 });
+    // 查不到分类时必须报错，不能当成安全网站。
+    for (const address of ["https://down.test/", "https://odd.test/"]) {
+      const failed = await check(address);
+      assert.equal(failed.status, 502, address);
+      assert.equal("category" in failed.json, false, address);
+    }
+    assert.equal((await check("not a url")).status, 400);
+
+    // 外层代理的明文 HTTP 转发：非本机、非 claude 域的绝对 URL 经代理放行；本机与 claude 域仍要求网关鉴权。
+    const rawHttp = (reqPath, hostHeader, extra = {}) => new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: inst.port,
+        path: reqPath,
+        method: "GET",
+        headers: { host: hostHeader, ...extra },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+    const proxied = await rawHttp("http://user:secret@example.test/hello?a=1#part", "example.test", { connection: "close, x-hop", "x-hop": "1" });
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.text, "plain-http-proxied");
+    assert.deepEqual(upstreamSeen, [{ method: "GET", url: "http://example.test/hello?a=1", host: "example.test", hop: undefined }]);
+
+    // 对方中途断开时只能断开，不能往网页内容里补写错误文字。
+    await assert.rejects(rawHttp("http://example.test/broken", "example.test"));
+
+    for (const host of ["127.0.0.1", "localhost.", "a.localhost.", "[::ffff:127.0.0.1]", "claude.ai."]) {
+      assert.notEqual((await rawHttp(`http://${host}/v1/models`, host)).text, "plain-http-proxied", host);
+    }
+    const blockedLoopback = await rawHttp("http://127.0.0.1/v1/models", "127.0.0.1");
+    assert.equal(blockedLoopback.status, 403);
+    const blockedClaude = await rawHttp("http://claude.ai/api/bootstrap", "claude.ai");
+    assert.equal(blockedClaude.status, 403);
+  } finally {
+    await stop(tplInst);
+    await stop(inst);
+    for (const server of [upstreamProxy, siteCheck]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});
+
+test("Artifacts Design top-level /code/artifact/<uuid> opens viewer shell and supports local download (#3941)", async () => {
+  const created = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 3941,
+      method: "tools/call",
+      params: { name: "create_from_type", arguments: { type_slug: "design", title: "Landing Page" } },
+    },
+  });
+  assert.equal(created.status, 200);
+  const { slug, download_url } = JSON.parse(created.json.result.content[0].text);
+  assert.equal(download_url, `https://claude.ai/__claude_local/artifacts/${slug}/download`);
+
+  await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 3942,
+      method: "tools/call",
+      params: {
+        name: "publish_version",
+        arguments: {
+          slug,
+          files: [
+            { path: "project/canvas.json", content: JSON.stringify({ title: "Landing Page", order: ["Artboard-1.dc.html"] }) },
+            { path: "project/Artboard-1.dc.html", content: "<!doctype html><h1>Design Preview</h1>" },
+          ],
+        },
+      },
+    },
+  });
+
+  // 顶层 WebContentsView / 侧栏 Design 直接打开 /code/artifact/<uuid>（无 product=viewer、非 iframe、带 ?surface=code 或 vanity 前缀）
+  for (const pathname of [
+    `/code/artifact/${slug}`,
+    `/code/artifact/${slug}/`,
+    `/code/artifact/${slug}?surface=code`,
+    `/code/artifact/landing-page-${slug}?org=local`,
+  ]) {
+    const view = await request(service, pathname, {
+      host: "claude.ai",
+      extraHeaders: { "sec-fetch-dest": "document" },
+    });
+    assert.equal(view.status, 200, pathname);
+    assert.match(view.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`), pathname);
+    assert.match(view.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`), pathname);
+  }
+
+  // frame-shell 请求 /i18n/frame-shell/* 不因本地词表未命中而崩掉连接
+  const shellI18n = await request(service, "/i18n/frame-shell/sign-in-headline.woff2", { host: "claude.ai" });
+  assert.ok([200, 404].includes(shellI18n.status), `unexpected status ${shellI18n.status}`);
+
+  // 主站与内容子域均提供本地 ZIP/单文件/HTML 下载（强制 attachment，不影响主站 raw 404 隔离）
+  const zipMain = await request(service, `/__claude_local/artifacts/${slug}/download`, { host: "claude.ai" });
+  assert.equal(zipMain.status, 200);
+  assert.equal(zipMain.headers["content-type"], "application/zip");
+  assert.match(zipMain.headers["content-disposition"], /^attachment;/);
+  assert.equal(zipMain.bytes.readUInt32LE(0), 0x04034b50);
+  assert.ok(zipMain.bytes.includes(Buffer.from("Design Preview")));
+
+  const fileMain = await request(service, `/__claude_local/artifacts/${slug}/download?path=project/Artboard-1.dc.html`, { host: "claude.ai" });
+  assert.equal(fileMain.status, 200);
+  assert.match(fileMain.bytes.toString("utf8"), /Design Preview/);
+
+  const zipFrameApi = await request(service, `/api/frame/${slug}/download`, { host: "claude.ai" });
+  assert.equal(zipFrameApi.status, 200);
+  assert.equal(zipFrameApi.headers["content-type"], "application/zip");
+
+  const zipSub = await request(service, `/__claude_local/artifacts/${slug}/download`, { host: `${slug}.claudeusercontent.com` });
+  assert.equal(zipSub.status, 200);
+  assert.equal(zipSub.headers["content-type"], "application/zip");
+
+  // 主站 raw 仍保持 404 隔离
+  const rawMain = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: "claude.ai" });
+  assert.equal(rawMain.status, 404);
+});
+
+test("Cowork sandbox network egress defaults to package_managers, supports allowlist CRUD, and persists across restarts (#3932)", async () => {
+  const stateFile = path.join(root, "egress-state.json");
+  const tplDir = path.join(root, "egress-template");
+  fs.cpSync(path.join(root, "runtime"), tplDir, { recursive: true });
+  fs.writeFileSync(path.join(tplDir, "mock", ".codex-plus-template"), "");
+  // 模拟录制模板里旧的关闭状态与 null 字段，验证会被实时本地出站设置覆盖。
+  fs.writeFileSync(path.join(tplDir, "mock", "bootstrap.json"), JSON.stringify({
+    account: {
+      settings: {
+        enabled_wiggle_egress: null,
+        wiggle_egress_allowed_hosts: null,
+        wiggle_egress_hosts_template: null,
+      },
+    },
+    current_user_access: {
+      features: [],
+      code_execution_network_egress_enabled: false,
+      code_execution_network_egress_template: "package_managers",
+      code_execution_network_egress_settable: "disabled",
+    },
+  }));
+
+  let inst = await start({
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    // 1. 默认开启 package_managers，覆盖录制模板里的 false / null
+    const boot1 = await request(inst, "/edge-api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot1.status, 200);
+    assert.equal(boot1.json.account.settings.enabled_wiggle_egress, true);
+    assert.equal(boot1.json.account.settings.wiggle_egress_hosts_template, "package_managers");
+    assert.deepEqual(boot1.json.account.settings.wiggle_egress_allowed_hosts, []);
+    assert.equal(boot1.json.organization.settings.enabled_wiggle_egress, true);
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_enabled, true);
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_template, "package_managers");
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_settable, "switch");
+
+    const hosts1 = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.equal(hosts1.status, 200);
+    assert.ok(hosts1.json.allowed_hosts.includes("registry.npmjs.org"));
+    assert.ok(hosts1.json.allowed_hosts.includes("pypi.org"));
+
+    // 2. 通过 PATCH /api/account/settings 的 delta 添加自定义域名（含协议前缀规范化、拒绝 *.. 非法格式、支持 gzip）
+    const addRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      extraHeaders: { "content-encoding": "gzip" },
+      body: zlib.gzipSync(JSON.stringify({
+        wiggle_egress_allowed_hosts_delta: { add: ["fuyao.aicubes.cn", "https://npm.internal.test/pkg", "*..bad.example"] },
+      })),
+    });
+    assert.equal(addRes.status, 200);
+    assert.deepEqual(addRes.json.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn", "npm.internal.test"]);
+
+    const hosts2 = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.ok(hosts2.json.allowed_hosts.includes("fuyao.aicubes.cn"));
+    assert.ok(hosts2.json.allowed_hosts.includes("npm.internal.test"));
+    assert.ok(hosts2.json.allowed_hosts.includes("registry.npmjs.org"));
+
+    // 3. 删除单个域名、切换 full_egress / custom 模板
+    const removeRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_allowed_hosts_delta: { remove: ["npm.internal.test"] } },
+    });
+    assert.equal(removeRes.status, 200);
+    assert.deepEqual(removeRes.json.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn"]);
+
+    const fullRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_hosts_template: "full_egress" },
+    });
+    assert.equal(fullRes.status, 200);
+    const hostsFull = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsFull.json.allowed_hosts, ["*"]);
+    const accessFull = await request(inst, "/api/bootstrap/local/current_user_access", { host: "claude.ai" });
+    assert.equal(accessFull.json.code_execution_network_egress_enabled, true);
+    assert.equal(accessFull.json.code_execution_network_egress_template, "full_egress");
+
+    const customRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_hosts_template: "custom" },
+    });
+    assert.equal(customRes.status, 200);
+    const hostsCustom = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsCustom.json.allowed_hosts, ["fuyao.aicubes.cn"]);
+
+    // 4. PUT /api/organizations/:org 带顶层 name/uuid + settings 时仅应用 settings、不污染 ACCOUNT.settings，且绝不回写 Set-Cookie
+    const orgDisable = await request(inst, "/api/organizations/local", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { name: "Local", uuid: "org-temp-id", settings: { enabled_wiggle_egress: false } },
+    });
+    assert.equal(orgDisable.status, 200);
+    assert.equal(orgDisable.headers["set-cookie"], undefined);
+    assert.equal(orgDisable.json.settings.enabled_wiggle_egress, false);
+    const acctSettingsAfterOrgPut = await request(inst, "/api/account/settings", { host: "claude.ai" });
+    assert.equal(acctSettingsAfterOrgPut.status, 200);
+    assert.equal(Object.hasOwn(acctSettingsAfterOrgPut.json, "name"), false);
+    assert.equal(Object.hasOwn(acctSettingsAfterOrgPut.json, "uuid"), false);
+    const hostsOff = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsOff.json.allowed_hosts, []);
+
+    // 恢复为开启 + package_managers + fuyao.aicubes.cn，并校验非法 JSON 不破坏持久化状态
+    await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { enabled_wiggle_egress: true, wiggle_egress_hosts_template: "package_managers" },
+    });
+    const badPatch = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: "{not-json",
+    });
+    assert.equal(badPatch.status, 400);
+  } finally {
+    await stop(inst);
+  }
+
+  // 5. 重启代理后，白名单域名与模板设置从 stateFile 恢复
+  inst = await start({
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    const bootAfter = await request(inst, "/edge-api/bootstrap", { host: "claude.ai" });
+    assert.equal(bootAfter.status, 200);
+    assert.equal(bootAfter.json.account.settings.enabled_wiggle_egress, true);
+    assert.equal(bootAfter.json.account.settings.wiggle_egress_hosts_template, "package_managers");
+    assert.deepEqual(bootAfter.json.account.settings.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn"]);
+    const hostsAfter = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.ok(hostsAfter.json.allowed_hosts.includes("fuyao.aicubes.cn"));
+    assert.ok(hostsAfter.json.allowed_hosts.includes("registry.npmjs.org"));
   } finally {
     await stop(inst);
   }

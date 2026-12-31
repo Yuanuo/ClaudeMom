@@ -30,13 +30,15 @@ import { responsesRequest } from "./gateway.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
+const MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024;
+if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: Node ${process.version} ${process.platform}/${process.arch}, loading modules`);
 // Linux 3p 只开放健康检查、模型列表、推理和计数，并用独立客户端令牌鉴权。
 // 网关不加载页面、扩展或会话存储，也不需要本地 CA 或 CONNECT 代理。
 const { gatewayOnly } = runtime;
 async function loadPageModules() {
   const [
     pageState, connectors, conversations, dictationPatch, official, artifacts,
-    remote, ext, extBackend, pageApiMod, plugins, projects, skills,
+    remote, ext, extBackend, pageApiMod, plugins, projects, skills, attachments,
   ] = await Promise.all([
     import("./page-state.mjs"),
     import("./connectors.mjs"),
@@ -51,6 +53,7 @@ async function loadPageModules() {
     import("./plugins.mjs"),
     import("./projects.mjs"),
     import("./skills.mjs"),
+    import("./attachments.mjs"),
   ]);
   return {
     createStateStore: pageState.createStateStore,
@@ -87,6 +90,7 @@ async function loadPageModules() {
     withProjectContext: projects.withProjectContext,
     withProjectMessages: projects.withProjectMessages,
     createSkillService: skills.createSkillService,
+    createAttachmentApi: attachments.createAttachmentApi,
   };
 }
 const {
@@ -99,8 +103,9 @@ const {
   createBackendHost, defaultRunnerPath, PAGE_API_PREFIX, createPageApi,
   DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree,
   createBlobStore, createProjectApi, withProjectContext, withProjectMessages,
-  createSkillService,
+  createSkillService, createAttachmentApi,
 } = gatewayOnly ? {} : await loadPageModules();
+if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: initializing ${gatewayOnly ? "gateway" : "desktop resources"}`);
 const officialAssets = !gatewayOnly && runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
@@ -425,9 +430,10 @@ if (!runtime.computerUse) {
   ORG.capabilities = ORG.capabilities.filter((name) => name !== "computer_use");
 }
 
-// 读取录制到的真实 bootstrap 作为模板（capture.mjs 产出）
+// 内嵌模板自带 bootstrap 和词表。它的 .cache 是持续增长的网页资源缓存，
+// 启动时不要逐个读元数据。只有手动录制的数据才需要从缓存还原接口和翻译。
+const useRecordedCache = !gatewayOnly && (!runtime.managed || Boolean(runtime.recordedDir));
 function loadRecordedBootstrap() {
-  if (dataManaged) return null;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -441,7 +447,7 @@ function loadRecordedBootstrap() {
   return null;
 }
 
-const RECORDED_BOOTSTRAP = gatewayOnly ? null : loadRecordedBootstrap();
+const RECORDED_BOOTSTRAP = useRecordedCache ? loadRecordedBootstrap() : null;
 
 // Cowork 的系统提示词由官方桌面端通过 system_prompts.cowork_system_prompt 下发。
 // 本地 mock 缺这一项时，渲染端拿到的提示词是空的，会直接报「Cowork 目前不可用」。
@@ -477,7 +483,7 @@ function coworkSystemPrompts() {
 // i18n 字典：.cache 里录制过的真实翻译文件（url 形如 claude.ai/i18n/s/zh-Hans.json?v=...）
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (gatewayOnly || dataManaged) return m;
+  if (!useRecordedCache) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -586,8 +592,9 @@ function json(res, obj, code = 200, extraHeaders = {}) {
 // 在官方 .claude.ai 留下的持久化 sessionKey，避免 Code 换票误判成「账号不一致」报 401（#45）。
 const LOCAL_COOKIE_MAX_AGE = 34560000;
 
-function activeOrgCookies() {
+function activeOrgCookies(req) {
   return [
+    ...attachmentApi.cookies(req),
     `org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `active_org_uuid=${ORG.uuid}; Path=/; SameSite=Lax`,
     `last_active_org=${ORG.uuid}; Path=/; SameSite=Lax`,
@@ -597,7 +604,7 @@ function activeOrgCookies() {
 }
 
 function jsonWithActiveOrg(res, obj, code = 200) {
-  return json(res, obj, code, { "set-cookie": activeOrgCookies() });
+  return json(res, obj, code, { "set-cookie": activeOrgCookies(res.req) });
 }
 
 function health() {
@@ -608,28 +615,77 @@ function health() {
 }
 
 let readyWriteTimer;
-function writeReady() {
+let readyPublished = false;
+function scheduleReadyWrite(delay, attempt) {
+  readyWriteTimer = setTimeout(() => {
+    readyWriteTimer = undefined;
+    writeReady(attempt);
+  }, delay);
+  readyWriteTimer.unref();
+}
+
+function writeReady(attempt = 0) {
   if (!READY_FILE) return;
   const temporary = `${READY_FILE}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(READY_FILE), { recursive: true, mode: 0o700 });
     fs.writeFileSync(temporary, `${JSON.stringify(health())}\n`, { mode: 0o600 });
+    fs.chmodSync(temporary, 0o600);
     fs.renameSync(temporary, READY_FILE);
-    fs.chmodSync(READY_FILE, 0o600);
-  } catch {
-    console.error("Claude local readiness could not be saved");
+    readyPublished = true;
+  } catch (error) {
+    // Windows 上短暂的文件占用会使原子替换失败。首次回执发出前宿主不会启动客户端，
+    // 因此不能依赖下一次请求触发重写。
+    const retry = attempt < 7 && ["EBUSY", "EACCES", "EPERM"].includes(error.code);
+    console.error(`Claude local readiness write failed: ${error.code} (${error.syscall ?? "write"}, attempt ${attempt + 1})`);
+    if (retry) return scheduleReadyWrite(Math.min(100 * 2 ** attempt, 1000), attempt + 1);
+    try { fs.unlinkSync(temporary); } catch {}
+    if (!readyPublished && runtime.managed) throw error;
   }
 }
 
 function noteClient() {
   lastClientAt = now();
-  if (!readyWriteTimer) {
-    readyWriteTimer = setTimeout(() => {
-      readyWriteTimer = undefined;
-      writeReady();
-    }, 500);
-    readyWriteTimer.unref();
+  if (!readyWriteTimer) scheduleReadyWrite(500, 0);
+}
+
+const PACKAGE_MANAGER_HOSTS = [
+  "registry.npmjs.org", "npmjs.com", "www.npmjs.com", "npmjs.org", "www.npmjs.org",
+  "yarnpkg.com", "registry.yarnpkg.com",
+  "pypi.org", "files.pythonhosted.org", "pythonhosted.org",
+  "github.com", "objects.githubusercontent.com",
+  "archive.ubuntu.com", "security.ubuntu.com",
+  "crates.io", "index.crates.io", "static.crates.io",
+  "playwright.download.prss.microsoft.com", "cdn.playwright.dev",
+];
+const VALID_EGRESS_TEMPLATES = new Set(["package_managers", "custom", "full_egress"]);
+const MAX_EGRESS_HOSTS = 500;
+
+function normalizeEgressHost(raw) {
+  if (typeof raw !== "string") return null;
+  let value = raw.trim().toLowerCase();
+  if (!value) return null;
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0].trim();
+  if (!value || value.length > 255 || /[\s\x00-\x1f\x7f]/.test(value)) return null;
+  if (value === "*") return "*";
+  if (!/^(?:\*\.|\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(value)) {
+    return null;
   }
+  return value;
+}
+
+function normalizeEgressHostList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    const host = normalizeEgressHost(item);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    result.push(host);
+    if (result.length >= MAX_EGRESS_HOSTS) break;
+  }
+  return result;
 }
 
 const CONV_STATE = new Map();
@@ -637,12 +693,102 @@ const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
 const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs）
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
+// 账号级可持久化设置：默认开启 Cowork 沙箱出站（package_managers），允许用户在设置页切换模板并增删白名单域名。
+const ACCOUNT_SETTINGS = {
+  enabled_wiggle_egress: true,
+  wiggle_egress_hosts_template: "package_managers",
+  wiggle_egress_allowed_hosts: [],
+  wiggle_egress_spotlight_viewed_at: "2026-01-01T00:00:00Z",
+};
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = gatewayOnly ? null : createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
-}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
+}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, ACCOUNT_SETTINGS);
+
+function currentEgressSettings() {
+  const enabled = typeof ACCOUNT_SETTINGS.enabled_wiggle_egress === "boolean"
+    ? ACCOUNT_SETTINGS.enabled_wiggle_egress
+    : true;
+  const hostsTemplate = VALID_EGRESS_TEMPLATES.has(ACCOUNT_SETTINGS.wiggle_egress_hosts_template)
+    ? ACCOUNT_SETTINGS.wiggle_egress_hosts_template
+    : "package_managers";
+  const allowedHosts = normalizeEgressHostList(ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts);
+  return { enabled, hostsTemplate, allowedHosts };
+}
+
+function effectiveCodeExecutionEgressHosts() {
+  const { enabled, hostsTemplate, allowedHosts } = currentEgressSettings();
+  if (!enabled) return [];
+  if (hostsTemplate === "full_egress") return ["*"];
+  if (hostsTemplate === "package_managers") {
+    return [...new Set([...PACKAGE_MANAGER_HOSTS, ...allowedHosts])];
+  }
+  return [...allowedHosts];
+}
+
+function syncAccountOrgSettings() {
+  const { enabled, hostsTemplate, allowedHosts } = currentEgressSettings();
+  ACCOUNT_SETTINGS.enabled_wiggle_egress = enabled;
+  ACCOUNT_SETTINGS.wiggle_egress_hosts_template = hostsTemplate;
+  ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts = allowedHosts;
+  for (const [key, value] of Object.entries(ACCOUNT_SETTINGS)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    ACCOUNT.settings[key] = value;
+  }
+  ORG.settings.enabled_wiggle_egress = enabled;
+  ORG.settings.wiggle_egress_hosts_template = hostsTemplate;
+  ORG.settings.wiggle_egress_allowed_hosts = allowedHosts;
+}
+syncAccountOrgSettings();
+
+function applyAccountSettingsPatch(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return false;
+  let hosts = normalizeEgressHostList(ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts);
+  if (typeof patch.enabled_wiggle_egress === "boolean") {
+    ACCOUNT_SETTINGS.enabled_wiggle_egress = patch.enabled_wiggle_egress;
+  }
+  if (typeof patch.wiggle_egress_hosts_template === "string" && VALID_EGRESS_TEMPLATES.has(patch.wiggle_egress_hosts_template)) {
+    ACCOUNT_SETTINGS.wiggle_egress_hosts_template = patch.wiggle_egress_hosts_template;
+  }
+  if (Array.isArray(patch.wiggle_egress_allowed_hosts)) {
+    hosts = normalizeEgressHostList(patch.wiggle_egress_allowed_hosts);
+  }
+  const delta = patch.wiggle_egress_allowed_hosts_delta;
+  if (delta && typeof delta === "object" && !Array.isArray(delta)) {
+    if (Array.isArray(delta.remove) && delta.remove.length) {
+      const removed = new Set(normalizeEgressHostList(delta.remove));
+      hosts = hosts.filter((host) => !removed.has(host));
+    }
+    if (Array.isArray(delta.add) && delta.add.length) {
+      hosts = normalizeEgressHostList([...hosts, ...delta.add]);
+    }
+  }
+  ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts = hosts;
+  for (const [key, value] of Object.entries(patch)) {
+    if (
+      key === "__proto__" || key === "constructor" || key === "prototype" ||
+      key.startsWith("internal_") || key.endsWith("_delta") ||
+      key === "enabled_wiggle_egress" || key === "wiggle_egress_hosts_template" || key === "wiggle_egress_allowed_hosts"
+    ) continue;
+    if (value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)) ||
+      (typeof value === "string" && value.length <= 512)) {
+      if (Object.keys(ACCOUNT_SETTINGS).length < 64 || Object.hasOwn(ACCOUNT_SETTINGS, key)) {
+        ACCOUNT_SETTINGS[key] = value;
+      }
+    }
+  }
+  syncAccountOrgSettings();
+  resolvedBootstrapCache = undefined;
+  stateStore?.flush();
+  return true;
+}
+const attachmentApi = gatewayOnly ? null : createAttachmentApi({ org: ORG.uuid, sessionKey: localSessionKey(ACCOUNT.uuid), json });
+function removeConversation(uuid) {
+  attachmentApi.forget(uuid);
+  return CONV_STATE.delete(uuid);
+}
 const projectApi = gatewayOnly ? null : createProjectApi({
   projects: PROJECTS,
   // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
@@ -651,7 +797,7 @@ const projectApi = gatewayOnly ? null : createProjectApi({
   changed: () => stateStore.flush(),
   conversations: () => [...CONV_STATE.values()],
   conversationRecord: (conv) => convToRest(conv),
-  removeConversation: (uuid) => CONV_STATE.delete(uuid),
+  removeConversation,
   json,
   readBody,
   decodeJsonBody,
@@ -697,6 +843,7 @@ const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
   : null;
 const remoteBridge = gatewayOnly ? null : createRemoteBridge({
   apiBaseUrl: "https://api.anthropic.com",
+  localToken: runtime.clientToken,
   ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
   getModels: () => ({
     defaultModel: runtime.model,
@@ -712,9 +859,14 @@ const remoteBridge = gatewayOnly ? null : createRemoteBridge({
 if (REMOTE_CONTROL_ENABLED) {
   const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
   const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+  const remoteLan = !["127.0.0.1", "::1", "localhost"].includes(remoteHost);
   remoteBridge.startMobileServer({
     port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
     host: remoteHost,
+    ...(remoteLan ? {
+      tlsCertPath: path.join(CA_DIR, "server.crt"),
+      tlsKeyPath: path.join(CA_DIR, "server.key"),
+    } : {}),
   }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
 }
 
@@ -921,6 +1073,12 @@ const ARTIFACT_ACCESS_FEATURES = {
     claude_code_remote_control: "available",
     cowork_remote_control: "available",
   } : {}),
+  ...(runtime.builtinBrowser ? {
+    // 放行内置浏览器面板权限，避免渲染进程将 coworkBrowserToolsEnabled 写回 false。
+    cowork_browser_pane: "available",
+    // 本地模式没有真实账号与 Chrome 扩展桥接，停用 claude-in-chrome 让模型直接使用内置浏览器。
+    claude_browser_extension: "blocked_by_entitlement",
+  } : {}),
 };
 
 function applyArtifactAccess(access) {
@@ -942,22 +1100,27 @@ function applyArtifactAccess(access) {
     }
     return mapped;
   };
+  const egress = currentEgressSettings();
   return {
     ...access,
     features: patchList(access.features, true),
     account_features: patchList(access.account_features, false),
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
   };
 }
 
 function localUserAccess() {
+  const egress = currentEgressSettings();
   return applyArtifactAccess({
     features: [],
     account_features: [],
     organization_permissions: [],
     core_skill_names: [],
-    code_execution_network_egress_enabled: false,
-    code_execution_network_egress_template: "",
-    code_execution_network_egress_settable: "disabled",
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
     artifacts_setting_blocks_classic_sharing: false,
     classic_sharing_block_reason: null,
   });
@@ -1088,6 +1251,17 @@ function forceDesignArtifacts(result, template) {
   };
 }
 
+// 内置浏览器外站与侧栏入口（frontend_preview_external_domains，javaHashId = 4112513247）。
+// 渲染进程一律按 Java hashCode 查 org_growthbook.features，托管空表与录制模板均未开启此项。
+const BUILTIN_BROWSER_WEB_FEATURE_ID = "4112513247";
+function forceBuiltinBrowserWeb(result) {
+  if (!result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [BUILTIN_BROWSER_WEB_FEATURE_ID]: { defaultValue: true } },
+  };
+}
+
 function handleDesignApi(req, res, p) {
   if (p === "/v1/design/move-gate") {
     json(res, { gate: "not_offered" });
@@ -1199,6 +1373,7 @@ function resolvedBootstrap() {
   allowProjectImages(result, template);
   forceProjects(result, template);
   forceDesignArtifacts(result, template);
+  if (runtime.builtinBrowser) forceBuiltinBrowserWeb(result);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
@@ -1279,7 +1454,7 @@ function restTime(value, fallback) {
  * 会话详情里的消息。REST 的 /completion 记在 chat_messages；claudeai-rpc 记在 turns，
  * 两边都要能读出来，否则从另一条路径建的会话打开就是空的。
  */
-function restMessages(c) {
+function restMessages(c, req) {
   // 旧版状态文件可能把数组字段缺省或显式置为 null；新版前端会直接对其调用 .some()/.map()。
   const withArrays = (message) => ({
     ...message,
@@ -1288,7 +1463,7 @@ function restMessages(c) {
     attachments: Array.isArray(message?.attachments) ? message.attachments : [],
     sync_sources: Array.isArray(message?.sync_sources) ? message.sync_sources : [],
   });
-  if (c.chat_messages?.length) return c.chat_messages.map(withArrays);
+  if (c.chat_messages?.length) return c.chat_messages.map((m) => ({ ...withArrays(m), ...attachmentApi.describe(req, c, m) }));
   const messages = [];
   for (const turn of c.turns || []) {
     const created = restTime(turn.created, c.created_at);
@@ -1320,7 +1495,7 @@ function restMessages(c) {
   return messages;
 }
 
-function convToRest(c, { messages = false } = {}) {
+function convToRest(c, { messages = false, req } = {}) {
   if (!REST_CONV_TEMPLATE) {
     try {
       if (dataManaged) throw new Error("Managed mode uses synthetic data");
@@ -1353,7 +1528,7 @@ function convToRest(c, { messages = false } = {}) {
     current_leaf_message_uuid: c.leafMessageId || c.current_leaf_message_uuid || null,
     live_status: live ? "running" : null,
     last_settled_at: live ? null : c.updated_at,
-    ...(messages ? { chat_messages: restMessages(c) } : {}),
+    ...(messages ? { chat_messages: restMessages(c, req) } : {}),
   };
 }
 
@@ -1451,7 +1626,7 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
   greq.end(payload);
 }
 
-function mockApi(req, res, url) {
+async function mockApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   const method = req.method;
 
@@ -1475,7 +1650,7 @@ function mockApi(req, res, url) {
 
   const convGet = p.match(/\/chat_conversations\/([0-9a-f-]{36})$/);
   if (convGet && method === "GET") {
-    return json(res, convToRest(ensureConv(convGet[1]), { messages: true }));
+    return json(res, convToRest(ensureConv(convGet[1]), { messages: true, req }));
   }
 
   // 会话列表：静态模板 + 运行期动态会话（RPC 建的）合并，按更新时间倒序
@@ -1644,16 +1819,22 @@ function mockApi(req, res, url) {
         features[id] = gbBool(true);
       }
     }
-    // 内置 Chromium 浏览器面板与 Chrome Web Store 扩展（builtinBrowser / coworkBrowser）。
+    // 内置 Chromium 浏览器面板与 Chrome Web Store 扩展（builtinBrowser / coworkBrowser）：
+    // 17519066/82412199/519660009/1310399734/1856403889/3990395613 为主进程 builtinBrowser 组开关，
+    // 3424452980/1951152674 为远程预览开关，
+    // 373905672 放行内置浏览器 Chrome Web Store 扩展，545063559 抑制停用 claude-in-chrome 后的组织提示。
     if (runtime.builtinBrowser) {
       for (const id of [
         "17519066",
         "82412199",
         "519660009",
         "1310399734",
+        "1856403889",
         "3990395613",
         "3424452980",
         "1951152674",
+        "373905672",
+        "545063559",
       ]) {
         features[id] = gbBool(true);
       }
@@ -1704,6 +1885,19 @@ function mockApi(req, res, url) {
     return json(res, { features });
   }
 
+  // 账户设置读写（含 Cowork 出站网络开关、模板及白名单域名增删持久化）。
+  if (p === "/api/account/settings") {
+    if (method === "GET") return json(res, { ...ACCOUNT.settings });
+    if (method === "PATCH" || method === "PUT") {
+      return readBody(req, (raw) => {
+        const parsed = decodeStrictJsonBody(req, raw);
+        if (!parsed.ok || !applyAccountSettingsPatch(parsed.value)) {
+          return json(res, { error: "Invalid account settings" }, 400);
+        }
+        return json(res, { ...ACCOUNT.settings });
+      });
+    }
+  }
   // 账户页会直接读取 reasons.length；本地后端不开放账号删除。
   if (method === "GET" && p === "/api/account/deletion-allowed") {
     return json(res, { deletable: false, reasons: [], display_message: null });
@@ -1809,6 +2003,7 @@ function mockApi(req, res, url) {
   }
   if (pluginApi(req, res, url, p)) return;
   if (connectorApi(req, res, url, p)) return;
+  if (await attachmentApi.handle(req, res, url, p)) return;
   if (projectApi.handle(req, res, url, p)) return;
   if (localCodeApi(req, res, url, p)) return;
 
@@ -1820,17 +2015,6 @@ function mockApi(req, res, url) {
     pagination: { has_more: false, next_cursor: null, cursor: null },
   };
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
-  // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
-  if (p === "/v1/oauth/token" && req.method === "POST") {
-    return json(res, {
-      access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
-      refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
-      token_type: "bearer",
-      expires_in: 86400,
-      scope: "user:profile user:inference user:sessions:claude_code",
-      created_at: Math.floor(Date.now() / 1000),
-    });
-  }
   // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
     const projectId = url.searchParams.get("chat_project_id");
@@ -2005,10 +2189,54 @@ function mockApi(req, res, url) {
       is_member: true,
     });
   }
+  // 组织级 Cowork 设置：渲染进程读 browser_pane_enabled 并同步回主进程 coworkBrowserToolsEnabled。
+  if (runtime.builtinBrowser && method === "GET" && /^\/api\/organizations\/[^/]+\/cowork_settings$/.test(p)) {
+    return json(res, { browser_pane_enabled: true });
+  }
+  // 内置浏览器打开和操作外站前的安全分类检查。本地没有真实账号，改问官方的匿名接口。
+  if (runtime.builtinBrowser && method === "POST" && p === "/api/web/url_hash_check/browser_extension") {
+    return readBody(req, (raw) => {
+      const query = decodeJsonBody(req, raw);
+      return answerSiteCheck(res, query?.url, query);
+    });
+  }
+  if (runtime.builtinBrowser && method === "GET" && p === "/api/web/domain_info/browser_extension") {
+    const query = Object.fromEntries(url.searchParams);
+    return answerSiteCheck(res, `https://${query.domain || ""}/`, query);
+  }
+  // Cowork / Code Execution 出站域名白名单（Desktop 主进程用于生成沙箱网络允许列表）。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/code_execution\/egress_hosts$/.test(p)) {
+    return json(res, { allowed_hosts: effectiveCodeExecutionEgressHosts() });
+  }
   // 组织详情不能带 Set-Cookie：Desktop 主进程监听 lastActiveOrg cookie，一变就重查插件白名单，
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
   // 活动组织的 cookie 由 bootstrap / account 等入口设置一次就够了。
   if (/^\/api\/organizations\/[^/]+$/.test(p)) {
+    if (method === "PUT" || method === "PATCH") {
+      return readBody(req, (raw) => {
+        const parsed = decodeStrictJsonBody(req, raw);
+        const body = parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+          ? parsed.value
+          : null;
+        if (body) {
+          if (body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
+            applyAccountSettingsPatch(body.settings);
+          } else {
+            const egressPatch = {};
+            for (const key of [
+              "enabled_wiggle_egress",
+              "wiggle_egress_hosts_template",
+              "wiggle_egress_allowed_hosts",
+              "wiggle_egress_allowed_hosts_delta",
+            ]) {
+              if (Object.hasOwn(body, key)) egressPatch[key] = body[key];
+            }
+            if (Object.keys(egressPatch).length) applyAccountSettingsPatch(egressPatch);
+          }
+        }
+        return json(res, ORG);
+      });
+    }
     return json(res, ORG);
   }
   if (/\/dust\/generate_session_title$/.test(p) && method === "POST") {
@@ -2087,19 +2315,18 @@ function mockApi(req, res, url) {
       });
     }
     if (method === "DELETE") {
-      CONV_STATE.delete(convMatch[1]);
+      removeConversation(convMatch[1]);
       stateStore.flush();
       res.writeHead(204, { "content-length": 0 });
       return res.end();
     }
-    if (CONV_STATE.has(convMatch[1])) return json(res, convToRest(ensureConv(convMatch[1]), { messages: true }));
+    if (CONV_STATE.has(convMatch[1])) return json(res, convToRest(ensureConv(convMatch[1]), { messages: true, req }));
     return json(res, { error: "not found" }, 404);
   }
-  if (/\/completion$/.test(p)) {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const body = decodeJsonBody(req, Buffer.concat(chunks));
+  if (/\/completion2?$/.test(p)) {
+    if (method !== "POST") return json(res, { error: "POST required" }, 405);
+    try {
+      const body = await attachmentApi.readCompletion(req);
       const prompt = (typeof body.prompt === "string" && body.prompt.trim() ? body.prompt : "")
         || firstUserText(body.messages)
         || firstUserText(body.message)
@@ -2108,6 +2335,8 @@ function mockApi(req, res, url) {
       const human = body.turn_message_uuids?.human_message_uuid || crypto.randomUUID();
       const asst = body.turn_message_uuids?.assistant_message_uuid || crypto.randomUUID();
       const convUuid = (p.match(/\/chat_conversations\/([0-9a-f-]{36})\/completion/) || [])[1];
+      const current = convUuid ? CONV_STATE.get(convUuid) ?? { uuid: convUuid, chat_messages: [] } : null;
+      const prepared = attachmentApi.prepare(req, url, current, body, human, prompt);
       const conv = convUuid ? ensureConv(convUuid) : null;
       const model = gatewayModel(runtime, body.model || conv?.model || process.env.GATEWAY_MODEL);
       if (conv && conv.model !== model) {
@@ -2134,7 +2363,8 @@ function mockApi(req, res, url) {
       });
       sendEv("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
       if (conv && !conv.chat_messages.some((m) => m.uuid === human)) {
-        pushMessage(conv, { uuid: human, sender: "human", text: prompt });
+        const message = pushMessage(conv, { uuid: human, sender: "human", text: prompt });
+        prepared.remember?.(message);
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
           conv.name = compact.length > 30 ? `${compact.slice(0, 30)}…` : compact;
@@ -2159,9 +2389,7 @@ function mockApi(req, res, url) {
         model,
         max_tokens: 4096,
         stream: true,
-        messages: conv ? conv.chat_messages.map((message) => ({
-          role: message.sender === "human" ? "user" : "assistant", content: message.text,
-        })) : [{ role: "user", content: prompt }],
+        messages: prepared.messages,
       }, projectApi.context(conv?.project_uuid)));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
@@ -2218,7 +2446,10 @@ function mockApi(req, res, url) {
       greq.on("error", (e) => fail(e.message));
       res.on("close", () => { if (!settled) { settled = true; greq.destroy(); } });
       greq.end(payload);
-    });
+    } catch (err) {
+      if (!res.headersSent) return attachmentApi.fail(res, err);
+      res.destroy();
+    }
     return;
   }
   // 这两个接口 Claude 用 zod 校验：通用兜底的 {} 会报「Invalid BFF response format」，
@@ -2317,22 +2548,59 @@ function serveCachedStaticAsset(req, res, url) {
 
 function readBody(req, cb) {
   const chunks = [];
-  req.on("data", (c) => chunks.push(c));
-  req.on("end", () => cb(Buffer.concat(chunks)));
-  req.on("error", () => cb(Buffer.alloc(0)));
+  let size = 0;
+  let tooLarge = false;
+  let finished = false;
+  req.on("data", (c) => {
+    if (tooLarge) return;
+    size += c.length;
+    if (size > MAX_PROXY_BODY_BYTES) {
+      tooLarge = true;
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (tooLarge || finished) return;
+    finished = true;
+    cb(Buffer.concat(chunks));
+  });
+  req.on("error", () => {
+    if (tooLarge || finished) return;
+    finished = true;
+    cb(Buffer.alloc(0));
+  });
 }
 
 // Chat 的 completion 请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
-function decodeJsonBody(req, raw) {
+function decompressBody(req, raw) {
   const encoding = String(req.headers["content-encoding"] || "").toLowerCase().trim();
-  let bytes = raw;
+  if (!encoding) return { ok: true, bytes: raw };
   try {
-    if (encoding === "gzip" || encoding === "x-gzip") bytes = zlib.gunzipSync(raw);
-    else if (encoding === "br") bytes = zlib.brotliDecompressSync(raw);
-    else if (encoding === "deflate") bytes = zlib.inflateSync(raw);
+    if (encoding === "gzip" || encoding === "x-gzip") return { ok: true, bytes: zlib.gunzipSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
+    if (encoding === "br") return { ok: true, bytes: zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
+    if (encoding === "deflate") return { ok: true, bytes: zlib.inflateSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
   } catch {
-    bytes = raw;
+    return { ok: false, bytes: raw };
   }
+  return { ok: true, bytes: raw };
+}
+
+function decodeStrictJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  if (!decompressed.ok) return { ok: false, value: null };
+  try {
+    const text = decompressed.bytes.toString("utf8").trim();
+    return text ? { ok: true, value: JSON.parse(text) } : { ok: false, value: null };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function decodeJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  const bytes = decompressed.ok ? decompressed.bytes : raw;
   try {
     return JSON.parse(bytes.toString("utf8") || "{}");
   } catch {
@@ -2927,6 +3195,40 @@ function upstreamCall(address, { method = "GET", headers = {}, body, limit = 8 *
   });
 }
 
+const SITE_CHECK_URL = "https://releases.claude.com/api/web/url_hash_check/browser_extension?anonymous=1";
+// 桌面端自己只等 5 秒。
+const SITE_CHECK_TIMEOUT_MS = 4500;
+const SITE_CATEGORIES = new Set(["category0", "category1", "category2", "category3", "category4"]);
+
+/**
+ * 网站安全分类：桌面端没有登录账号时用的就是这个匿名接口，只发网址，不带任何凭据。
+ * 查不到时如实报错，由桌面端按「未能检查」处理，不能冒充安全网站。
+ */
+async function answerSiteCheck(res, address, query) {
+  if (typeof address !== "string" || !URL.canParse(address)) return json(res, { error: "Invalid URL" }, 400);
+  const site = new URL(address);
+  if (!/^https?:$/.test(site.protocol)) return json(res, { error: "Invalid URL" }, 400);
+  site.username = site.password = site.hash = "";
+  const question = { url: site.href };
+  // 客户端声明自己认得的分类级别；不带的话，需要逐次确认的网站会被归成直接禁止。
+  for (const key of ["max_supported_category", "max_policy_tier"]) {
+    const level = Number(query?.[key]);
+    if (Number.isInteger(level) && level > 0) question[key] = level;
+  }
+  try {
+    const { status, body } = await upstreamCall(SITE_CHECK_URL, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(question), limit: 64 * 1024, timeout: SITE_CHECK_TIMEOUT_MS,
+    });
+    const answer = status === 200 ? JSON.parse(body.toString("utf8")) : null;
+    if (!SITE_CATEGORIES.has(answer?.category)) throw new Error(`site check answered ${status}`);
+    json(res, { domain: site.hostname, category: answer.category, org_policy: null });
+  } catch (error) {
+    log(`site check failed: ${error.message}`);
+    json(res, { error: "Site check unavailable" }, 502);
+  }
+}
+
 const fetchUpstream = (address, limit) => upstreamCall(address, { limit });
 
 const PLUGIN_DIRECTORY_URL = "https://api.anthropic.com/api/directory/plugins";
@@ -3290,14 +3592,88 @@ function serveArtifactsMcp(req, res, url, hostName) {
   return artifactService.handleMcp(req, res);
 }
 
+// Desktop 19 的 oauth-v2 在主窗口域发起授权，换票仍可能走 api.anthropic.com。
+// 两端共享授权码和 scope，不能让主站的 /v1/* 兜底把授权响应变成 {}。
+function handleDesktopOauth(req, res, url, isMainClaudeHost) {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(pathname)) {
+    json(res, { session_stale_for_elevated_grant: false });
+    return true;
+  }
+  if (req.method !== "POST") return false;
+  if (/^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(pathname)) {
+    readBody(req, (raw) => {
+      const body = decodeJsonBody(req, raw) ?? {};
+      const code = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
+      if (typeof body.scope === "string" && body.scope.trim()) {
+        if (OAUTH_CODE_SCOPES.size >= 64) OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
+        OAUTH_CODE_SCOPES.set(code, body.scope.trim());
+      }
+      const redirect = typeof body.redirect_uri === "string" && URL.canParse(body.redirect_uri)
+        ? new URL(body.redirect_uri) : new URL("claude://oauth/callback");
+      redirect.searchParams.set("code", code);
+      if (typeof body.state === "string") redirect.searchParams.set("state", body.state);
+      json(res, { redirect_uri: redirect.href, code, state: body.state });
+    });
+    return true;
+  }
+  if (pathname === "/v1/oauth/token/revoke") {
+    readBody(req, () => json(res, {}));
+    return true;
+  }
+  if (pathname !== "/v1/oauth/token") return false;
+  readBody(req, (raw) => {
+    const body = decodeJsonBody(req, raw) ?? {};
+    const requested = typeof body.scope === "string" ? body.scope.trim() : "";
+    const scope = requested || OAUTH_CODE_SCOPES.get(body.code);
+    OAUTH_CODE_SCOPES.delete(body.code);
+    // 保持主站刷新令牌的原有字段和默认权限。
+    if (isMainClaudeHost) {
+      return json(res, {
+        access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
+        refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
+        token_type: "bearer",
+        expires_in: 86400,
+        scope: scope || "user:profile user:inference user:sessions:claude_code",
+        created_at: Math.floor(Date.now() / 1000),
+      });
+    }
+    json(res, {
+      access_token: "local-access-" + crypto.randomUUID(),
+      refresh_token: "local-refresh-" + crypto.randomUUID(),
+      token_type: "Bearer",
+      expires_in: 28800,
+      ...(scope ? { scope } : {}),
+    });
+  });
+  return true;
+}
+
 function handle(req, res, hostHeader) {
   const host = hostHeader || "claude.ai";
-  const url = new URL(req.url, `https://${host}`);
+  let url;
+  try {
+    url = new URL(req.url, `https://${host}`);
+  } catch {
+    return json(res, { error: "Invalid request URL" }, 400);
+  }
+  if (runtime.managed && isManagedLocalPath(url.pathname) && !hasManagedToken(req)) {
+    return json(res, { error: "Local gateway authorization required" }, 403);
+  }
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
+
+  if (MODE !== "passthrough" && (isMainClaudeHost || /(^|\.)anthropic\.com$/.test(hostName)) &&
+      /^\/(v1\/)?oauth\//.test(url.pathname) && handleDesktopOauth(req, res, url, isMainClaudeHost)) return;
+
+  // Desktop 的远程 Files API 用独立 Bearer 身份，不能混用网页 Cookie，亦不能落入真站转发。
+  if (MODE !== "passthrough" && (isMainClaudeHost || hostName === "api.anthropic.com") &&
+      /^\/v1\/(files|filestore)(?:\/|$)/.test(url.pathname)) {
+    return json(res, { type: "error", error: { type: "invalid_request_error", message: "本地模式暂不支持远程 Files API。" } }, 501);
+  }
 
   // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
   if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
@@ -3318,14 +3694,11 @@ function handle(req, res, hostHeader) {
   if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
     if (artifactService.serveShellAsset(res, url.pathname)) return;
   }
-  // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  // 查看器外壳：/code/artifact/<id>、/code/frame/<id>、/artifact/<short> 及命中的类型路由（含顶层视图、WebContentsView 与 iframe）。
   if (
     isMainClaudeHost &&
     (req.method === "GET" || req.method === "HEAD") &&
-    /^\/(?:code\/(?:artifact|frame)|artifact)\/[0-9A-Za-z_-]{8,36}$/.test(url.pathname) &&
-    (url.searchParams.get("product") === "viewer" ||
-      req.headers["sec-fetch-dest"] === "iframe" ||
-      url.pathname.startsWith("/artifact/"))
+    artifactService.isViewerPath(url.pathname)
   ) {
     return artifactService.serveViewerShell(req, res, url);
   }
@@ -3394,24 +3767,30 @@ function handle(req, res, hostHeader) {
     ["GET", "HEAD"].includes(req.method)
   ) {
     const body = localI18n(localI18nPath);
-    const headers = {
-      "content-type": "application/json; charset=utf-8",
-      "content-length": body.length,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-    };
-    if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
-    res.writeHead(200, headers);
-    return res.end(req.method === "HEAD" ? undefined : body);
+    if (body) {
+      const headers = {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": body.length,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      };
+      if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
+      res.writeHead(200, headers);
+      return res.end(req.method === "HEAD" ? undefined : body);
+    }
   }
 
   const officialResourcePath = (() => {
     // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
     if (!["GET", "HEAD"].includes(req.method)) return null;
     if (!useOfficialShell) {
-      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
+      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/*、/images/* 与 /i18n/frame-shell/* 也必须同源从本机出。
       if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
-      if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
+      if (
+        !/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname) &&
+        !url.pathname.startsWith("/images/") &&
+        !url.pathname.startsWith("/i18n/frame-shell/")
+      ) return null;
       return officialAssets.read(url.pathname) ? url.pathname : null;
     }
     const mapI18nPath = (pathname) => {
@@ -3423,6 +3802,7 @@ function handle(req, res, hostHeader) {
     if (isMainClaudeHost && (
       url.pathname.startsWith("/assets/") ||
       url.pathname.startsWith("/audio/") ||
+      url.pathname.startsWith("/i18n/frame-shell/") ||
       url.pathname.startsWith("/i18n/") && !runtime.localization ||
       url.pathname.startsWith("/images/") ||
       ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
@@ -3435,6 +3815,7 @@ function handle(req, res, hostHeader) {
       if (
         pathname.startsWith("/assets/") ||
         pathname.startsWith("/audio/") ||
+        pathname.startsWith("/i18n/frame-shell/") ||
         pathname.startsWith("/i18n/") && !runtime.localization ||
         pathname.startsWith("/images/") ||
         ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
@@ -3543,57 +3924,7 @@ function handle(req, res, hostHeader) {
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
   if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
     if (serveCachedStaticAsset(req, res, url)) return;
-    // api.anthropic.com 的 OAuth 换票链本地化：authorize 回 redirect_uri(带 code)，token 回凭据。
-    // 真服务器会拒掉我们种的假 sessionKey，导致 oauth-v2 fresh exchange 失败、
-    // 客户端判 session_stale_relogin → "Couldn't verify your sign-in"。
     if (MODE !== "passthrough" && /(^|\.)anthropic\.com$/i.test(host)) {
-      // GET 探测：会话是否对 elevate grant 过期 → false 即新鲜
-      if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(url.pathname)) {
-        return json(res, { session_stale_for_elevated_grant: false });
-      }
-      if (req.method === "POST" && /^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(url.pathname)) {
-        return readBody(req, (raw) => {
-          const authCode = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
-          try {
-            const j = JSON.parse(raw.toString("utf8"));
-            if (typeof j.scope === "string" && j.scope.trim()) {
-              if (OAUTH_CODE_SCOPES.size >= 64) {
-                OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
-              }
-              OAUTH_CODE_SCOPES.set(authCode, j.scope.trim());
-            }
-            const rt = String(j.redirect_uri || "claude://oauth/callback");
-            const sep = rt.includes("?") ? "&" : "?";
-            const loc = `${rt}${sep}code=${authCode}${j.state ? `&state=${encodeURIComponent(j.state)}` : ""}`;
-            return json(res, { redirect_uri: loc, code: authCode, state: j.state });
-          } catch {
-            return json(res, { redirect_uri: `claude://oauth/callback?code=${authCode}`, code: authCode });
-          }
-        });
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token/revoke") {
-        return readBody(req, () => json(res, {}));
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token") {
-        return readBody(req, (raw) => {
-          let scope;
-          try {
-            const body = JSON.parse(raw.toString("utf8"));
-            scope = typeof body.scope === "string" && body.scope.trim() ? body.scope.trim() : undefined;
-            if (!scope && typeof body.code === "string" && OAUTH_CODE_SCOPES.has(body.code)) {
-              scope = OAUTH_CODE_SCOPES.get(body.code);
-              OAUTH_CODE_SCOPES.delete(body.code);
-            }
-          } catch {}
-          return json(res, {
-            access_token: "local-access-" + crypto.randomUUID(),
-            refresh_token: "local-refresh-" + crypto.randomUUID(),
-            token_type: "Bearer",
-            expires_in: 28800,
-            ...(scope ? { scope } : {}),
-          });
-        });
-      }
       // oauth profile / account：authorize 后的身份与订阅档位确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
         return json(res, {
@@ -3771,7 +4102,7 @@ function handle(req, res, hostHeader) {
       "content-type": "text/html; charset=utf-8",
       "content-length": Buffer.byteLength(shell),
       "cache-control": "no-store",
-      ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies() } : {}),
+      ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies(res.req) } : {}),
     });
     return res.end(shell);
   }
@@ -3783,7 +4114,7 @@ function handle(req, res, hostHeader) {
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": body.length,
-        "set-cookie": activeOrgCookies(),
+        "set-cookie": activeOrgCookies(res.req),
       });
       return res.end(body);
     }
@@ -4071,9 +4402,131 @@ function handleDictationUpgrade(req, clientSocket, head) {
 
 inner?.on("upgrade", handleDictationUpgrade);
 
+function hasManagedToken(req) {
+  const bearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+    ? req.headers.authorization.slice(7).trim()
+    : "";
+  const supplied = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : bearer;
+  const actual = Buffer.from(supplied);
+  const expected = Buffer.from(runtime.clientToken);
+  return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
+}
+
+function hasManagedProxyToken(req) {
+  const value = typeof req.headers["proxy-authorization"] === "string" ? req.headers["proxy-authorization"] : "";
+  if (!value.startsWith("Bearer ")) return false;
+  const actual = Buffer.from(value.slice(7).trim());
+  const expected = Buffer.from(runtime.clientToken);
+  return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
+}
+
+function isManagedLocalPath(pathname) {
+  // 这两个接口本来就使用匿名外站检查，不承载本地账号或网关凭据。
+  if (pathname === "/api/web/url_hash_check/browser_extension" || pathname === "/api/web/domain_info/browser_extension") return false;
+  return pathname.startsWith("/api/") ||
+    pathname.startsWith("/v1/") ||
+    pathname.startsWith("/edge-api/") ||
+    pathname.startsWith("/claudeai-rpc/") ||
+    pathname.startsWith("/__claude_local/") ||
+    pathname.startsWith("/__codex_claude_local/");
+}
+
+function isBlockedHttpProxyHost(hostname) {
+  // 末尾的点和 IPv4 映射的 IPv6（URL 会写成 ::ffff:7f00:1）指向同一台主机，一并识别。
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$|\.+$/g, "");
+  return isBlockedPrivateProxyHost(bare) || MITM_HOSTS.test(bare);
+}
+
+function isBlockedPrivateProxyHost(hostname) {
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$|\.+$/g, "");
+  if (!bare || bare === "localhost" || bare.endsWith(".localhost")) return true;
+  if (net.isIP(bare) === 4) {
+    const octets = bare.split(".").map(Number);
+    const [a, b] = octets;
+    return a === 0 || a === 10 || a === 127 || a === 169 && b === 254 ||
+      a === 100 && b >= 64 && b <= 127 ||
+      a === 172 && b >= 16 && b <= 31 ||
+      a === 192 && (b === 0 || b === 168) ||
+      a === 198 && (b === 18 || b === 19) ||
+      a >= 224;
+  }
+  if (net.isIP(bare) === 6) {
+    const mapped = bare.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped) {
+      const high = Number.parseInt(mapped[1], 16);
+      const low = Number.parseInt(mapped[2], 16);
+      return isBlockedPrivateProxyHost(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
+    }
+    return bare === "::" || bare === "::1" || bare.startsWith("fc") || bare.startsWith("fd") || bare.startsWith("fe8") ||
+      bare.startsWith("fe9") || bare.startsWith("fea") || bare.startsWith("feb");
+  }
+  return false;
+}
+
+// 去掉只对一段连接有效的头，包括 Connection 里点名的。原样转发会让另一侧误判连接能否复用。
+function endToEndHeaders(headers) {
+  const result = { ...headers };
+  const named = String(headers.connection || "").toLowerCase().split(",").map((name) => name.trim());
+  for (const name of [...named, "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "upgrade"]) {
+    delete result[name];
+  }
+  return result;
+}
+
+// 非 claude 域名的明文 HTTP 代理转发（与 CONNECT 的 passThrough 对应）：
+// 内置浏览器打开 http:// 站点时，Chromium 直接发绝对地址请求到外层代理，不走 CONNECT。
+function passThroughHttp(req, res, target) {
+  const port = Number(target.port || 80);
+  if (port < 1 || port > 65535) return json(res, { error: "Invalid proxy target port" }, 400);
+  const headers = { ...endToEndHeaders(req.headers), host: target.host };
+  // 本机地址在进来之前已经拦下。
+  const viaProxy = Boolean(UPSTREAM_PROXY);
+  const options = viaProxy
+    ? {
+        host: UPSTREAM_PROXY.hostname.replace(/^\[|\]$/g, ""),
+        port: Number(UPSTREAM_PROXY.port || 80),
+        method: req.method,
+        path: target.origin + target.pathname + target.search,
+        headers: { ...headers, ...upstreamProxyAuth() },
+      }
+    : {
+        host: target.hostname.replace(/^\[|\]$/g, ""),
+        port,
+        method: req.method,
+        path: target.pathname + target.search,
+        headers,
+      };
+  const upstream = http.request(options, (upRes) => {
+    // 只限制连接和等响应头的时间，下载和长连接不掐断。
+    upstream.setTimeout(0);
+    res.writeHead(upRes.statusCode || 502, endToEndHeaders(upRes.headers));
+    upRes.on("error", () => res.destroy());
+    upRes.pipe(res);
+  });
+  upstream.setTimeout(PASS_THROUGH_CONNECT_TIMEOUT_MS, () => upstream.destroy(new Error("Upstream HTTP timeout")));
+  upstream.on("error", () => {
+    // 响应已经开始时只能断开，补写文字会混进网页内容。
+    if (res.headersSent) return res.destroy();
+    res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Gateway");
+  });
+  req.on("aborted", () => upstream.destroy());
+  res.on("close", () => { if (!res.writableEnded) upstream.destroy(); });
+  req.pipe(upstream);
+}
+
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
 const outer = http.createServer((req, res) => {
+  if (!gatewayOnly && /^http:\/\//i.test(req.url || "")) {
+    let target;
+    try { target = new URL(req.url); } catch { target = null; }
+    if (target && target.protocol === "http:" && !isBlockedHttpProxyHost(target.hostname)) {
+      noteClient();
+      log(`PASS-THROUGH HTTP ${req.method} ${target.host}${target.pathname}`);
+      return passThroughHttp(req, res, target);
+    }
+  }
   const u = localRequestUrl(req.url, req.headers.host);
   if (!u) return json(res, { error: "Invalid request URL" }, 400);
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
@@ -4167,7 +4620,12 @@ function passThrough(clientSocket, host, port, head) {
   // CONNECT 交过来的 socket 没人读，Claude 断开时这里收不到 FIN/RST。隧道建好前先读着：
   // 早到的数据暂存，建好后补发；Claude 在这期间关掉就立刻取消。
   const early = [];
-  const onEarlyData = (chunk) => early.push(chunk);
+  let earlyBytes = 0;
+  const onEarlyData = (chunk) => {
+    earlyBytes += chunk.length;
+    if (earlyBytes > MAX_PROXY_BODY_BYTES) return teardown();
+    early.push(chunk);
+  };
   const onEarlyEnd = () => teardown();
   clientSocket.on("data", onEarlyData);
   clientSocket.once("end", onEarlyEnd);
@@ -4193,7 +4651,7 @@ function passThrough(clientSocket, host, port, head) {
   };
 
   if (UPSTREAM_PROXY && !isLoopbackHost(host)) {
-    const authority = `${host}:${port}`;
+    const authority = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
     pending = http.request({
       host: UPSTREAM_PROXY.hostname,
       port: Number(UPSTREAM_PROXY.port || 80),
@@ -4217,7 +4675,17 @@ function passThrough(clientSocket, host, port, head) {
 if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
   noteClient();
   clientSocket.on("error", () => {});
-  const [host, port = "443"] = req.url.split(":");
+  // CONNECT 的 IPv6 地址带方括号。端口越界会让 net.connect 同步抛错，
+  // 此时 socket 上的 error 监听还没装上，整个本地代理都会退出。
+  const target = /^(?:\[([^\]]+)\]|([^\s:\[\]@/?#]+))(?::(\d+))?$/.exec(req.url);
+  const port = Number(target?.[3] ?? 443);
+  if (!target || (target[1] && !net.isIPv6(target[1])) || port < 1 || port > 65535) {
+    return clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
+  const host = target[1] || target[2];
+  if (isBlockedPrivateProxyHost(host) && !(runtime.managed && hasManagedProxyToken(req))) {
+    return clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
   if (!MITM_HOSTS.test(host)) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);
@@ -4237,7 +4705,7 @@ if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
   writeReady();
-  console.log(`claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
+  console.log(`[${now()}] claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
 });
 
 const clientSockets = new Set();

@@ -416,6 +416,43 @@ export function isPrivateFile(metadata, { platform = process.platform, uid = pro
   return uid === undefined || metadata.uid === uid;
 }
 
+// 只认 `头名: key=value; key=value;` 独占一行的计费归因格式，以头名开头的普通说明文字不算。
+const BILLING_LINE_RE =
+  /^x-anthropic-billing-(?:header|hdr):[ \t]*\w+=[^;\r\n]*(?:;[ \t]*\w+=[^;\r\n]*)*;?[ \t]*(?:[\r\n]+|$)/i;
+
+function isAnthropicOAuthKey(key) {
+  return typeof key === "string" && key.startsWith("sk-ant-oat");
+}
+
+/**
+ * 去掉 Claude Code 在 system 开头注入的计费归因块（`x-anthropic-billing-header:` /
+ * `x-anthropic-billing-hdr:`），避免每轮变化的 `cch=` 打穿第三方上游的前缀缓存与粘性会话（#72）。
+ * 上游使用官方 Anthropic OAuth 令牌（`sk-ant-oat...`）时保留。
+ */
+function stripBillingSystem(value, key) {
+  if (isAnthropicOAuthKey(key)) return;
+  const { system } = value;
+  if (typeof system === "string") {
+    if (!BILLING_LINE_RE.test(system)) return;
+    const text = system.replace(BILLING_LINE_RE, "");
+    if (text.trim()) value.system = text;
+    else delete value.system;
+    return;
+  }
+  if (!Array.isArray(system)) return;
+  const isBilling = (block) => isRecord(block) && block.type === "text" &&
+    typeof block.text === "string" && BILLING_LINE_RE.test(block.text);
+  if (!system.some(isBilling)) return;
+  const kept = system.flatMap((block) => {
+    if (!isBilling(block)) return [block];
+    const text = block.text.replace(BILLING_LINE_RE, "");
+    return text.trim() ? [{ ...block, text }] : [];
+  });
+  // 有的上游拒收空数组，整个字段一起省略。
+  if (kept.length) value.system = kept;
+  else delete value.system;
+}
+
 /**
  * 解析并改写一次 `/v1/messages` 请求体。除改写后的 body 外，还返回客户端声明的
  * 模型（`requested`）和实际转发的模型（`forwarded`）：映射身份需要在响应里
@@ -427,6 +464,7 @@ export function gatewayRequest(config, raw) {
   const requested = typeof value.model === "string" ? value.model : "";
   delete value.diagnostics;
   if (isRecord(value.metadata)) delete value.metadata.diagnostics;
+  stripBillingSystem(value, config?.key);
   value.model = gatewayModel(config, value.model);
   return { body: Buffer.from(JSON.stringify(value)), requested, forwarded: value.model };
 }
@@ -446,7 +484,7 @@ export function gatewayBody(config, raw) {
 export function gatewayBetaHeader(rawBeta, key) {
   const text = Array.isArray(rawBeta) ? rawBeta.join(",") : String(rawBeta ?? "");
   if (!text.trim()) return undefined;
-  if (typeof key === "string" && key.startsWith("sk-ant-oat")) return text;
+  if (isAnthropicOAuthKey(key)) return text;
   const kept = text
     .split(",")
     .map((entry) => entry.trim())
@@ -734,6 +772,11 @@ export function modelSelectors(config, selected = clientModel(config)) {
       thinking: { type: "effort", effort_options: [{ id: "medium", name: "Medium" }] },
     });
   }
+  // Desktop 在选择文件之前检查 mm_images。与录制模板的 Chat / Cowork 保持一致，
+  // 只开放这两个入口，具体模型是否接受多模态由上游在发送时判断。
+  const attachmentModels = models.map((entry) => ({
+    ...entry, capabilities: { ...entry.capabilities, mm_images: true, mm_pdf: true },
+  }));
   const surfaces = ["chat", "code", "cc", "ccr", "ccd", "cowork", "design", "office_agent", "claude_science"];
   return {
     model_selector_state: surfaces.map((id) => ({
@@ -741,7 +784,7 @@ export function modelSelectors(config, selected = clientModel(config)) {
       selection_source: "global_default",
     })),
     model_selector_config: surfaces.map((id) => ({
-      id, models, description: "",
+      id, models: id === "chat" || id === "cowork" ? attachmentModels : models, description: "",
       settings_vocabulary: { create_mode: { default: 1 }, effort_level: { medium: 2 }, thinking_mode: { off: 3 } },
     })),
   };

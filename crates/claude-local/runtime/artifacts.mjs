@@ -69,6 +69,10 @@ const TYPE_ALIASES = new Map([
 ]);
 const DEFAULT_TYPE = "design";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_ARTIFACT_VERSIONS = 256;
+const MAX_ARTIFACT_METADATA_BYTES = 8 * 1024 * 1024;
+const MAX_ARTIFACT_BLOB_BYTES = 256 * 1024 * 1024;
+const MAX_ARTIFACT_FILES_PER_VERSION = 5_000;
 const TYPE_DEFAULTS_FILE = "_type_defaults.json";
 const NO_USER_DEFAULT_NOTE = "This user has chosen to have no default for this type.";
 
@@ -192,14 +196,123 @@ function blankDesignSystemTokens(title) {
   };
 }
 
-/** 从 URL、cart_<uuid> 或裸 id 里提取候选标识，再交给 resolveId 做严格校验。 */
+const VIEWER_PRIMARY_RE = /^\/(?:code\/(?:artifact|frame)|artifact)\/([^/?#]+)\/?$/;
+const VIEWER_TYPED_RE = /^\/(?:docs|slides|motion|sheets)\/([^/?#]+)\/?$/i;
+const TRAILING_UUID_RE = /(?:^|-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const TRAILING_SHORT_HEX_RE = /(?:^|-)([0-9a-f]{22})$/i;
+
+/** 从 vanity-slug（如 `my-design-<uuid>`）或裸 id 中剥离出真实候选 id。 */
+function stripVanitySlug(segment) {
+  const raw = String(segment || "").trim();
+  if (!raw) return "";
+  if (/^[0-9a-f-]+$/i.test(raw)) return raw;
+  const uuidMatch = TRAILING_UUID_RE.exec(raw);
+  if (uuidMatch) return uuidMatch[1];
+  const shortMatch = TRAILING_SHORT_HEX_RE.exec(raw);
+  if (shortMatch) return shortMatch[1];
+  return raw;
+}
+
+/** 从查看器路径（支持 /code/artifact/<id>、/code/frame/<id>、/artifact/<short> 及类型路由、可选末尾斜杠与 vanity 前缀）提取候选 id。 */
+export function extractViewerArtifactId(pathname, { allowTypedRoutes = false } = {}) {
+  const cleanPath = String(pathname || "").split(/[?#]/, 1)[0];
+  let match = VIEWER_PRIMARY_RE.exec(cleanPath);
+  if (!match && allowTypedRoutes) match = VIEWER_TYPED_RE.exec(cleanPath);
+  if (!match) return null;
+  let segment = match[1];
+  try {
+    segment = decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+  const candidate = stripVanitySlug(segment);
+  return /^[0-9a-f-]{8,36}$/i.test(candidate) ? candidate : null;
+}
+
+/** 从 URL、cart_<uuid>、vanity slug 或裸 id 里提取候选标识，再交给 resolveId 做严格校验。 */
 function normalizeIdCandidate(value) {
   let raw = String(value || "").trim();
   if (!raw) return "";
-  const urlMatch = raw.match(/\/(?:code\/(?:artifact|frame)|artifact)\/([0-9A-Za-z_-]{8,64})(?:[/?#]|$)/i);
+  const urlMatch = raw.match(/\/(?:code\/(?:artifact|frame)|artifact|docs|slides|motion|sheets)\/([^/?#]+)(?:\/?(?:[?#]|$))/i);
   if (urlMatch) raw = urlMatch[1];
   if (raw.toLowerCase().startsWith("cart_")) raw = raw.slice(5);
-  return raw;
+  return stripVanitySlug(raw);
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buffer) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buffer.length; i++) {
+    c = CRC32_TABLE[(c ^ buffer[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 无外部依赖的标准 ZIP（STORE 模式，UTF-8 文件名），供本地作品导出下载。 */
+export function buildZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const cleanName = sanitizeRelPath(entry.path);
+    if (!cleanName) continue;
+    const nameBuf = Buffer.from(cleanName, "utf8");
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data ?? ""), "utf8");
+    const crc = crc32(dataBuf);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 flag
+    local.writeUInt16LE(0, 8); // STORE
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, dataBuf);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + dataBuf.length;
+  }
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const count = centralParts.length / 2;
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(count, 8);
+  end.writeUInt16LE(count, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, ...centralParts, end]);
+}
+
+function contentDispositionAttachment(rawName, fallbackName = "artifact.zip") {
+  const cleaned = String(rawName || "")
+    .replace(/[\x00-\x1f\x7f"\\/:*?<>|]+/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120) || fallbackName;
+  const ascii = cleaned.replace(/[^\x20-\x7e]/g, "_").replace(/^[_.\s-]+|[_.\s-]+$/g, "") || fallbackName;
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cleaned)}`;
 }
 
 const MIME = {
@@ -284,6 +397,21 @@ export function createArtifactService({
     return path.join(dirOf(id), "blobs", hash);
   }
 
+  function blobBytes(id) {
+    const directory = path.join(dirOf(id), "blobs");
+    let total = 0;
+    try {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const stat = fs.statSync(path.join(directory, entry.name));
+        total += stat.size;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    return total;
+  }
+
   function readBlob(id, entry) {
     try {
       return fs.readFileSync(blobPath(id, entry[1]));
@@ -354,6 +482,7 @@ export function createArtifactService({
         favicon: type.favicon,
         icon_key: type.icon_key,
         open_url: `${origin}/code/artifact/${id}`,
+        download_url: `${origin}/__claude_local/artifacts/${id}/download`,
         short_id: frameShortId(id),
         last_viewed_at: meta.last_viewed_at || updatedAt,
         sort_time: meta.last_viewed_at || updatedAt,
@@ -432,13 +561,13 @@ export function createArtifactService({
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) throw new Error(`artifact not found: ${id}`);
     const meta = metaOf(id);
-    if (title) {
-      meta.title = String(title);
-      writeJson(path.join(dir, "desktop.json"), meta);
+    const { doc, versions } = versionsOf(id);
+    if (versions.length >= MAX_ARTIFACT_VERSIONS) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_VERSIONS}-version limit`);
     }
-    fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
     const existingNames = names();
     const entries = [];
+    const pendingBlobs = new Map();
     for (const file of files) {
       if (!file || typeof file !== "object") continue;
       const fromRef = file.from_slug || file.artifact || "";
@@ -451,7 +580,7 @@ export function createArtifactService({
         const copied = readFileOf(srcId, cleanFrom);
         if (!copied) continue;
         const hash = sha256(copied);
-        fs.writeFileSync(blobPath(id, hash), copied);
+        if (!pendingBlobs.has(hash) && !fs.existsSync(blobPath(id, hash))) pendingBlobs.set(hash, copied);
         entries.push([destPath, hash, file.content_type || file.contentType || mimeOf(destPath)]);
         continue;
       }
@@ -460,18 +589,33 @@ export function createArtifactService({
       const raw = String(file.content ?? file.text ?? "");
       const buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
       const hash = sha256(buffer);
-      fs.writeFileSync(blobPath(id, hash), buffer);
+      if (!pendingBlobs.has(hash) && !fs.existsSync(blobPath(id, hash))) pendingBlobs.set(hash, buffer);
       entries.push([filePath, hash, file.content_type || file.contentType || mimeOf(filePath)]);
     }
-    const { doc, versions } = versionsOf(id);
-    const removed = new Set(remove.map(String));
+    if (entries.length > MAX_ARTIFACT_FILES_PER_VERSION) {
+      throw new Error(`artifact version has reached the ${MAX_ARTIFACT_FILES_PER_VERSION}-file limit`);
+    }
+    const addedBlobBytes = [...pendingBlobs.values()].reduce((sum, buffer) => sum + buffer.length, 0);
+    if (blobBytes(id) + addedBlobBytes > MAX_ARTIFACT_BLOB_BYTES) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_BLOB_BYTES}-byte blob limit`);
+    }
+    const removed = new Set(Array.isArray(remove) ? remove.map(String) : []);
     const previousFiles = (versions[versions.length - 1]?.files || []).filter((entry) => !removed.has(String(entry[0])));
     const merged = new Map(previousFiles.map((entry) => [entry[0], entry]));
     for (const entry of entries) merged.set(entry[0], entry);
     const ver = `v${versions.length + 1}`;
-    versions.push({ ver, createdAt: new Date().toISOString(), entry: "publish", files: [...merged.values()] });
-    doc.versions = versions;
-    writeJson(path.join(dir, "artifact.json"), doc);
+    const nextVersion = { ver, createdAt: new Date().toISOString(), entry: "publish", files: [...merged.values()] };
+    const nextDoc = { ...doc, versions: [...versions, nextVersion] };
+    if (Buffer.byteLength(JSON.stringify(nextDoc), "utf8") > MAX_ARTIFACT_METADATA_BYTES) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_METADATA_BYTES}-byte metadata limit`);
+    }
+    fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
+    for (const [hash, buffer] of pendingBlobs) fs.writeFileSync(blobPath(id, hash), buffer);
+    if (title) {
+      meta.title = String(title);
+      writeJson(path.join(dir, "desktop.json"), meta);
+    }
+    writeJson(path.join(dir, "artifact.json"), nextDoc);
     log(`artifact publish ${id} ${ver} files=${entries.length}`);
     return { id, ver, url: `${origin}/code/artifact/${id}`, files: entries.length };
   }
@@ -909,10 +1053,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           ver: runtimeVersion(typeName),
           typeInstance: true,
           contract: asarManifest?.contract || latestContract().version || "0.2.47",
-          capabilities: asarManifest?.capabilities || {},
+          capabilities: { downloads: {}, ...(asarManifest?.capabilities || {}) },
           perm: { role: "owner" },
           files: baseFiles,
         };
+    if (!doc.capabilities || typeof doc.capabilities !== "object") doc.capabilities = { downloads: {} };
+    else if (!doc.capabilities.downloads) doc.capabilities = { ...doc.capabilities, downloads: {} };
     const { latest, first } = latestOf(id);
     const projectFiles = ((latest?.files) || []).map((entry) => {
       const buffer = readBlob(id, entry);
@@ -933,6 +1079,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     doc.typeSlug = type.slug;
     doc.type = { ...(doc.type || {}), slug: type.slug };
     doc.viewerPath = `/artifact/${frameShortId(id)}`;
+    doc.download_url = `${origin}/__claude_local/artifacts/${id}/download`;
     doc.id = id;
     doc.files = (doc.files || []).filter((file) => !String(file.path).startsWith("project/")).concat(projectFiles);
     doc.created_at = first?.createdAt || doc.created_at || null;
@@ -949,7 +1096,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       "cache-control": "no-store",
       ...extra,
     });
-    res.end(buffer);
+    res.end(res.req?.method === "HEAD" ? undefined : buffer);
   }
 
   function json(res, value, status = 200) {
@@ -970,7 +1117,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
   }
 
-  function readBody(req) {
+  function readBody(req, res) {
     return new Promise((resolve) => {
       const chunks = [];
       let size = 0;
@@ -981,13 +1128,27 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         resolve(Buffer.concat(chunks).toString("utf8"));
       };
       req.on("data", (chunk) => {
-        if (size < MAX_BODY_BYTES) {
-          chunks.push(chunk);
-          size += chunk.length;
+        if (done) return;
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) {
+          done = true;
+          if (res && !res.headersSent) {
+            const body = JSON.stringify({ error: "request body too large" });
+            res.writeHead(413, {
+              "content-type": "application/json; charset=utf-8",
+              "content-length": Buffer.byteLength(body),
+              "cache-control": "no-store",
+              connection: "close",
+            });
+            res.end(body);
+          }
+          req.destroy?.();
+          return;
         }
+        chunks.push(chunk);
       });
-      req.on("end", finish);
-      req.on("error", finish);
+      req.on("end", () => { if (!done) finish(); });
+      req.on("error", () => { if (!done) finish(); });
     });
   }
 
@@ -1009,14 +1170,14 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (p === "/api/frame/telemetry" && method === "POST") {
-      readBody(req).then(() => {
+      readBody(req, res).then(() => {
         res.writeHead(204, { "cache-control": "no-store" });
         res.end();
       });
       return true;
     }
     if (p === "/api/frame/member-org" && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (method === "GET" && p === "/api/frame/types") {
@@ -1048,7 +1209,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
       const slug = decodeURIComponent(p.split("/")[4]);
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let title = "";
         try {
           const parsed = JSON.parse(raw);
@@ -1068,7 +1229,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        readBody(req, res).then((raw) => {
           let artifactSlug = "";
           try {
             const parsed = JSON.parse(raw);
@@ -1091,7 +1252,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        readBody(req, res).then((raw) => {
           let artifactSlug = null;
           try {
             const parsed = JSON.parse(raw);
@@ -1233,7 +1394,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     if (method === "POST" && retitle) {
       const id = resolveId(names(), retitle[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let title = null;
         try { title = JSON.parse(raw)?.title; } catch {}
         if (typeof title === "string" && title) patchMeta(id, { title });
@@ -1279,15 +1440,15 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/people$/.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/compartment$/.test(p) || /^\/api\/frame\/share-key\/[^/]+\/rotate$/.test(p)) {
-      readBody(req).then(() => json(res, { share_key: crypto.randomUUID() }));
+      readBody(req, res).then(() => json(res, { share_key: crypto.randomUUID() }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/(listing|org)$/.test(p)) {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+$/.test(p)) {
@@ -1301,7 +1462,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           version: crypto.randomUUID(),
         });
       } else {
-        readBody(req).then(() => json(res, { ok: true, version: crypto.randomUUID() }));
+        readBody(req, res).then(() => json(res, { ok: true, version: crypto.randomUUID() }));
       }
       return true;
     }
@@ -1311,7 +1472,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (/^\/api\/frame\/comments\/[^/]+\/(to-claude|reads|people)$/.test(p)) {
       if (method === "GET") json(res, { people: [] });
-      else readBody(req).then(() => json(res, { ok: true }));
+      else readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/activity\/[^/]+$/.test(p) && method === "GET") {
@@ -1341,20 +1502,20 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/user\/resolve\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
+      readBody(req, res).then(() => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
       return true;
     }
     if (/^\/api\/frame\/user\/mint\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
+      readBody(req, res).then(() => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
       return true;
     }
     if (p === "/api/frame/track" && method === "POST") {
-      readBody(req).then(() => json(res, {}));
+      readBody(req, res).then(() => json(res, {}));
       return true;
     }
     const lookup = p.match(/^\/api\/frame\/artifact\/(lookup|search)\/([0-9A-Za-z_-]{8,64})$/);
     if (lookup && method === "POST") {
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let body = {};
         try { body = JSON.parse(raw) || {}; } catch {}
         let rows = listArtifacts();
@@ -1371,14 +1532,40 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/consent\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
+      readBody(req, res).then(() => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
+      return true;
+    }
+    const downloadByPrefix = p.match(/^\/api\/frame\/download\/([0-9A-Za-z_-]{8,64})$/);
+    if ((method === "GET" || method === "HEAD") && downloadByPrefix) {
+      const id = resolveId(names(), normalizeIdCandidate(downloadByPrefix[1]));
+      if (!id) return notFound(), true;
+      return handleDownload(req, res, url, id);
+    }
+    const downloadBySuffix = p.match(/^\/api\/frame\/([0-9A-Za-z_-]{8,64})\/download$/);
+    if ((method === "GET" || method === "HEAD") && downloadBySuffix) {
+      const id = resolveId(names(), normalizeIdCandidate(downloadBySuffix[1]));
+      if (!id) return notFound(), true;
+      return handleDownload(req, res, url, id);
+    }
+    const retitleThumb = p.match(/^\/api\/frame\/retitle\/([0-9A-Za-z_-]{8,64})\/thumbnail$/);
+    if (retitleThumb && (method === "POST" || method === "PUT")) {
+      readBody(req, res).then(() => json(res, { ok: true }));
+      return true;
+    }
+    if (/^\/api\/frame\/agent-space-labels\/[^/]+$/.test(p)) {
+      json(res, { labels: [] });
+      return true;
+    }
+    if (/^\/api\/frame\/(?:control|report|compartment-claim)\/[^/]+$/.test(p)) {
+      if (method === "GET") json(res, { ok: true });
+      else readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     const self = p.match(/^\/api\/frame\/self\/([0-9A-Za-z_-]{8,64})$/);
     if (self && method === "POST") {
       const id = resolveId(names(), self[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         try {
           const parsed = JSON.parse(raw.toString("utf8"));
           if (parsed && typeof parsed === "object") {
@@ -1417,6 +1604,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
       });
       return true;
+    }
+    const download = p.match(/^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/download$/);
+    if (download && (req.method === "GET" || req.method === "HEAD")) {
+      const id = resolveId(names(), normalizeIdCandidate(download[1]));
+      if (!id) return json(res, { error: "not_found" }, 404), true;
+      return handleDownload(req, res, url, id);
     }
 
     if (p === "/_t") {
@@ -1497,18 +1690,116 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     return json(res, { error: "not_found" }, 404), true;
   }
 
+  // ── 本地导出 / 下载（ZIP、单文件、HTML） ───────────────────
+  function collectExportFiles(id) {
+    const meta = metaOf(id);
+    const typeName = normalizedTypeName(meta);
+    const { latest } = latestOf(id);
+    const files = [];
+    for (const entry of latest?.files || []) {
+      const clean = sanitizeRelPath(entry[0]);
+      if (!clean) continue;
+      const data = readBlob(id, entry);
+      if (!data) continue;
+      files.push({ path: clean, data, contentType: entry[2] || mimeOf(clean) });
+    }
+    if (!files.length) {
+      if (typeName === "design") {
+        files.push(
+          { path: "project/canvas.json", data: Buffer.from(JSON.stringify(blankCanvas(meta.title), null, 2), "utf8"), contentType: "application/json; charset=utf-8" },
+          { path: "project/Artboard-1.dc.html", data: Buffer.from(blankBoardHtml(), "utf8"), contentType: "text/html; charset=utf-8" },
+        );
+      } else if (typeName === "design_system") {
+        files.push(
+          { path: "project/design-system.json", data: Buffer.from(JSON.stringify(blankDesignSystemJson(meta.title), null, 2), "utf8"), contentType: "application/json; charset=utf-8" },
+          { path: "project/tokens.json", data: Buffer.from(JSON.stringify(blankDesignSystemTokens(meta.title), null, 2), "utf8"), contentType: "application/json; charset=utf-8" },
+        );
+      }
+    }
+    return files;
+  }
+
+  function handleDownload(req, res, url, id) {
+    const meta = metaOf(id);
+    const title = String(meta.title || typeOf(meta.type).title || "artifact");
+    const files = collectExportFiles(id);
+    const requestedPath = url.searchParams.get("path");
+    if (requestedPath) {
+      const clean = sanitizeRelPath(requestedPath);
+      if (!clean) return json(res, { error: "invalid_path" }, 400), true;
+      const found = files.find((item) => item.path === clean);
+      if (!found) return json(res, { error: "not_found" }, 404), true;
+      send(res, 200, found.contentType || mimeOf(clean), found.data, {
+        "content-disposition": contentDispositionAttachment(path.basename(clean), "file"),
+        "x-content-type-options": "nosniff",
+      });
+      return true;
+    }
+    const format = String(url.searchParams.get("format") || "zip").toLowerCase();
+    if (format === "html") {
+      const htmlEntry = files.find((item) => item.path === "project/index.html")
+        || files.find((item) => item.path === "index.html")
+        || files.find((item) => /\.html?$/i.test(item.path) && item.path.startsWith("project/"))
+        || files.find((item) => /\.html?$/i.test(item.path));
+      const body = htmlEntry ? htmlEntry.data : previewHtml(id);
+      if (!body) return json(res, { error: "not_found" }, 404), true;
+      send(res, 200, "text/html; charset=utf-8", body, {
+        "content-disposition": contentDispositionAttachment(`${title}.html`, "artifact.html"),
+        "x-content-type-options": "nosniff",
+      });
+      return true;
+    }
+    const zip = buildZip(files);
+    send(res, 200, "application/zip", zip, {
+      "content-disposition": contentDispositionAttachment(`${title}.zip`, "artifact.zip"),
+      "x-content-type-options": "nosniff",
+    });
+    return true;
+  }
+
+  function localFallbackViewerHtml(id) {
+    const meta = metaOf(id);
+    const title = escapeHtml(meta.title || typeOf(meta.type).title || "Artifact");
+    const files = collectExportFiles(id);
+    const rawUrl = `https://${id}.claudeusercontent.com/__claude_local/artifacts/${id}/raw`;
+    const zipUrl = `/__claude_local/artifacts/${id}/download`;
+    const fileItems = files
+      .map((f) => {
+        const href = `${zipUrl}?path=${encodeURIComponent(f.path)}`;
+        return `<li><a href="${escapeHtml(href)}"><code>${escapeHtml(f.path)}</code></a> <span>(${f.data.length} B)</span></li>`;
+      })
+      .join("");
+    return `<!doctype html><html lang="zh-CN" data-frame-uuid="${escapeHtml(id)}" data-frame-uchost="${escapeHtml(id)}.claudeusercontent.com"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>
+:root{color-scheme:light dark}body{margin:0;padding:24px;background:#faf9f5;color:#1f1e1d;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}@media(prefers-color-scheme:dark){body{background:#1c1b19;color:#f0ece4}}
+main{max-width:960px;margin:0 auto}.bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+h1{font-size:18px;margin:0}.actions{display:flex;gap:10px;flex-wrap:wrap}
+.btn{display:inline-block;padding:8px 14px;border-radius:10px;background:#b4472e;color:#fff;text-decoration:none;font-weight:600;font-size:13px}
+.btn.sec{background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35)}
+iframe{width:100%;height:65vh;border:1px solid rgba(128,128,128,.25);border-radius:12px;background:#fff}
+.files{margin-top:16px;padding:16px;border:1px solid rgba(128,128,128,.22);border-radius:12px}
+.files h2{font-size:13px;margin:0 0 8px;opacity:.75}ul{margin:0;padding-left:18px}li{margin:4px 0}li a{color:inherit}
+</style></head><body><main><div class="bar"><h1>${title}</h1><div class="actions"><a class="btn" href="${zipUrl}">下载全部文件 (.zip)</a><a class="btn sec" href="${zipUrl}?format=html">下载 HTML</a></div></div><iframe sandbox="allow-downloads" src="${escapeHtml(rawUrl)}" title="${title}"></iframe><section class="files"><h2>作品文件（${files.length}）</h2><ul>${fileItems || "<li>暂无文件</li>"}</ul></section></main></body></html>`;
+  }
+
+  /** 判断是否为本地作品查看器路径（含 /code/artifact/<id>、/code/frame/<id>、/artifact/<short> 及命中的类型路由）。 */
+  function isViewerPath(pathname) {
+    if (extractViewerArtifactId(pathname, { allowTypedRoutes: false })) return true;
+    const typed = extractViewerArtifactId(pathname, { allowTypedRoutes: true });
+    return Boolean(typed && resolveId(names(), typed));
+  }
+
   // ── 查看器外壳：/code/artifact/<uuid> / /artifact/<short> ───
   function serveViewerShell(req, res, url) {
-    const match = /^\/(?:code\/(?:artifact|frame)|artifact)\/([0-9A-Za-z_-]{8,36})$/.exec(url.pathname);
-    if (!match) return false;
-    const id = resolveId(names(), match[1]);
+    const candidate = extractViewerArtifactId(url.pathname, { allowTypedRoutes: true });
+    if (!candidate) return false;
+    const id = resolveId(names(), candidate);
     if (!id) {
       send(res, 404, "text/html; charset=utf-8", "<!doctype html><meta charset=utf-8><p>Artifact not found</p>");
       return true;
     }
     const resource = officialAssets?.read?.("/frame-shell.html") || frameAssets?.readShell?.("frame-shell.html");
     if (!resource || !resource.body) {
-      send(res, 503, "text/plain; charset=utf-8", "frame shell unavailable");
+      send(res, 200, "text/html; charset=utf-8", localFallbackViewerHtml(id), { "x-content-type-options": "nosniff" });
       return true;
     }
     const contentHost = `${id}.claudeusercontent.com`;
@@ -1556,21 +1847,23 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
   function previewBridge(id, meta) {
     const title = escapeHtml(meta.title || "Artifact");
     const url = `/code/artifact/${id}`;
+    const downloadUrl = `/__claude_local/artifacts/${id}/download`;
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title><style>
 :root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#faf9f5;color:#1f1e1d;
 font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}@media(prefers-color-scheme:dark){body{background:#1c1b19;color:#f0ece4}}
 .card{max-width:420px;padding:28px 26px;border:1px solid rgba(128,128,128,.25);border-radius:16px;background:color-mix(in srgb,currentColor 4%,transparent);text-align:center}
-h1{font-size:16px;margin:0 0 6px}p{margin:0 0 18px;opacity:.75;font-size:13px}
+h1{font-size:16px;margin:0 0 6px}p{margin:0 0 18px;opacity:.75;font-size:13px}.actions{display:flex;justify-content:center;gap:10px;flex-wrap:wrap}
 a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;color:#fff;text-decoration:none;font-weight:600;font-size:13px}
-</style></head><body><div class="card"><h1>${title}</h1><p>这是一个 design/slides 画板作品，需要 Claude 的 frame 运行时才能交互预览。</p><a href="${url}" target="_blank" rel="noopener">在 Claude 中打开</a></div></body></html>`;
+a.sec{background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35)}
+</style></head><body><div class="card"><h1>${title}</h1><p>这是一个 design/slides 画板作品，需要 Claude 的 frame 运行时才能交互预览。</p><div class="actions"><a href="${url}" target="_blank" rel="noopener">在 Claude 中打开</a><a class="sec" href="${downloadUrl}">下载作品 (.zip)</a></div></div></body></html>`;
   }
 
   function escapeHtml(text) {
     return String(text).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
   }
 
-  /** 主站同源元数据接口（不含 raw HTML）。 */
+  /** 主站同源元数据与附件下载接口（不含内联 raw HTML，下载强制 attachment + nosniff）。 */
   function handleLocalApi(method, url, req, res) {
     const p = url.pathname.replace(/\/+$/, "") || "/";
     if (method !== "GET" && method !== "HEAD") return false;
@@ -1578,10 +1871,11 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       json(res, { artifacts: listArtifacts() });
       return true;
     }
-    const match = /^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/(meta)$/.exec(p);
+    const match = /^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/(meta|download)$/.exec(p);
     if (match) {
-      const id = resolveId(names(), match[1]);
+      const id = resolveId(names(), normalizeIdCandidate(match[1]));
       if (!id) return json(res, { error: "not_found" }, 404), true;
+      if (match[2] === "download") return handleDownload(req, res, url, id);
       json(res, rowOf(id) || { id });
       return true;
     }
@@ -1731,14 +2025,19 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       case "create_artifact": {
         const typeSlug = args.type_slug || args.slug || args.type || "";
         const { id } = createArtifact(typeSlug, args.title || "");
-        return toolResult({ slug: id, url: `${origin}/code/artifact/${id}`, type: typeBySlug(typeSlug) });
+        return toolResult({
+          slug: id,
+          url: `${origin}/code/artifact/${id}`,
+          download_url: `${origin}/__claude_local/artifacts/${id}/download`,
+          type: typeBySlug(typeSlug),
+        });
       }
       case "publish_version":
       case "edit_version":
       case "publish_files": {
         const id = requireId();
         const result = publishVersion(id, Array.isArray(args.files) ? args.files : [], { title: args.title, remove: args.remove });
-        return toolResult(result);
+        return toolResult({ ...result, download_url: `${origin}/__claude_local/artifacts/${id}/download` });
       }
       case "list_artifacts": {
         if (args.type) {
@@ -1768,7 +2067,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       case "get_artifact": {
         const id = requireId();
         const { doc } = versionsOf(id);
-        return toolResult({ slug: id, ...doc });
+        return toolResult({ slug: id, download_url: `${origin}/__claude_local/artifacts/${id}/download`, ...doc });
       }
       case "list_files": {
         const id = requireId();
@@ -1800,7 +2099,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
 
   /** JSON-RPC over HTTP（MCP streamable HTTP）。 */
   async function handleMcp(req, res) {
-    const raw = await readBody(req);
+    const raw = await readBody(req, res);
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -1907,6 +2206,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     handleFrameApi,
     handleFrameHost,
     handleLocalApi,
+    isViewerPath,
     serveViewerShell,
     serveShellAsset,
     handleMcp,
